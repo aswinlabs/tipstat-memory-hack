@@ -1,5 +1,11 @@
 # Tipstat Memory Hack 2026 - participant kit
 
+## TypeScript placeholder service
+
+The Node service exposes the HTTP contract with placeholder responses; it does not implement memory or actions. Install Node.js and npm, then run `npm ci`, `npm run build`, and `npm start`. Rebuild after editing TypeScript; `dist/server.js` must be present in the Docker build context.
+
+For Docker, run `docker compose -f docker-compose.yml -f compose.extra.yml up --build`. The override starts the Node service, and `apt-packages.txt` installs Node in the provided image. To exercise the service locally, run `python3 -m harness.run --system http://localhost:8000 --data data/dev/persona_a --world auto --judge offline --out runs/typescript-stub`. The service uses Node's standard library; TypeScript and Node type definitions are development dependencies.
+
 Build the long-term memory of a personal assistant. **What** you are building is in
 [PROBLEM.md](PROBLEM.md); the exact API is in [SPEC.md](SPEC.md); the rules and scoring are in
 [RULES.md](RULES.md). This page gets your laptop ready, step by step.

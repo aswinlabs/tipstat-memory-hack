@@ -1,0 +1,28 @@
+{
+  "name": "tipstat-memory-hack",
+  "version": "1.0.0",
+  "description": "Build the long-term memory of a personal assistant. **What** you are building is in [PROBLEM.md](PROBLEM.md); the exact API is in [SPEC.md](SPEC.md); the rules and scoring are in [RULES.md](RULES.md). This page gets your laptop ready, step by step.",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "build": "tsc",
+    "start": "node dist/server.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aswinlabs/tipstat-memory-hack.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/aswinlabs/tipstat-memory-hack/issues"
+  },
+  "homepage": "https://github.com/aswinlabs/tipstat-memory-hack#readme",
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  },
+  "private": "true"
+}
