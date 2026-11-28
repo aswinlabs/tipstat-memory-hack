@@ -1,316 +1,79 @@
-# Tipstat Memory Hack 2026 - participant kit
+# Memory + action agent (Tipstat Memory Hack 2026)
 
-## TypeScript placeholder service
+Long-term memory and a tool-using agent behind the HTTP contract in [SPEC.md](SPEC.md).
+Design: [MEMORY.md](MEMORY.md). Task: [PROBLEM.md](PROBLEM.md). Rules: [RULES.md](RULES.md).
 
-The Node service exposes the HTTP contract with placeholder responses; it does not implement memory or actions. Install Node.js and npm, then run `npm ci`, `npm run build`, and `npm start`. Rebuild after editing TypeScript; `dist/server.js` must be present in the Docker build context.
-
-For Docker, run `docker compose -f docker-compose.yml -f compose.extra.yml up --build`. The override starts the Node service, and `apt-packages.txt` installs Node in the provided image. To exercise the service locally, run `python3 -m harness.run --system http://localhost:8000 --data data/dev/persona_a --world auto --judge offline --out runs/typescript-stub`. The service uses Node's standard library; TypeScript and Node type definitions are development dependencies.
-
-Build the long-term memory of a personal assistant. **What** you are building is in
-[PROBLEM.md](PROBLEM.md); the exact API is in [SPEC.md](SPEC.md); the rules and scoring are in
-[RULES.md](RULES.md). This page gets your laptop ready, step by step.
-
-Commands are given for **macOS** (Terminal) and **Windows** (PowerShell). Run them in order;
-each step ends with a check so you know it worked.
-
----
-
-## 1. Install the prerequisites
-
-You need: **Git**, **Python 3.10+**, **Docker Desktop**, a **GitHub account**, and the AI
-coding tool you plan to use, logged in.
-
-**macOS** (with [Homebrew](https://brew.sh)):
+## Run
 
 ```bash
-brew install git python@3.12
-brew install --cask docker          # then open Docker Desktop once and let it finish starting
+docker compose -f docker-compose.yml -f compose.extra.yml up --build
 ```
 
-**Windows** (PowerShell):
+The override starts `node dist/server.js` in the organizers' unchanged image. `dist/` is committed;
+the image installs no npm packages and needs no internet at runtime. Set `OPENAI_BASE_URL` and
+`OPENAI_API_KEY` (see `.env.example`; never commit `.env`).
 
-```powershell
-winget install Git.Git
-winget install Python.Python.3.12
-winget install Docker.DockerDesktop # then open Docker Desktop once; it may ask to enable WSL 2 and restart
-```
-
-Close and reopen your terminal, then check:
-
-| | macOS | Windows |
-|---|---|---|
-| Python | `python3 --version` (3.10 or newer) | `python --version` (3.10 or newer) |
-| Git | `git --version` | `git --version` |
-| Docker | `docker compose version` | `docker compose version` |
-
-> On Windows, if `python` opens the Microsoft Store, use `py` instead of `python` everywhere below.
-
-In Docker Desktop > Settings > Resources, give Docker **at least 4 CPUs and 8 GB of memory**.
-
----
-
-## 2. Create your repository from this template
-
-1. On this repository's GitHub page, click **Use this template** > **Create a new repository**.
-2. Owner: your own account. Name: anything (e.g. `memory-hack-<yourname>`). Visibility: **Public**.
-3. Clone it:
+Without Docker (Node 20+):
 
 ```bash
-git clone https://github.com/<your-username>/<your-repo>.git
-cd <your-repo>
+npm ci
+npm test          # type check, build, unit and MCP integration tests (needs python3)
+npm start         # port 8000; export OPENAI_BASE_URL / OPENAI_API_KEY first
 ```
 
-(Same commands on Windows.) This folder is your **project folder** for the whole day. Keep all
-your work in it.
+Rebuild (`npm run build`) after editing `src/`.
 
-**Check:** `git log --oneline` shows one commit, created today.
-
----
-
-## 3. Set up Hawk Eye (before you write any code)
-
-Hawk Eye is the small activity tracker every participant runs. It reads the conversation history
-your AI coding tools already save, **for this project folder only**, after you agree, and sends it
-to the organizers signed and tamper-evident. It installs nothing into your tools and changes none
-of their files. Nothing from before you set it up is ever collected, so **set it up before you
-start working**.
-
-You need the **invitation code** from your Hawk Eye email. It works once.
-
-**macOS** - pick the file for your chip (Apple menu > About This Mac: "Apple M…" = `arm64`, "Intel" = `amd64`):
+## Evaluate
 
 ```bash
-mkdir -p ~/hawk-eye && cd ~/hawk-eye
-curl -fLO https://hawk-eye.tipstat.com/releases/hawk-eye-collector-darwin-arm64     # Intel: ...-darwin-amd64
-curl -fsSL https://hawk-eye.tipstat.com/releases/SHA256SUMS | grep darwin-arm64      # published checksum
-shasum -a 256 hawk-eye-collector-darwin-arm64                                        # must print the SAME value
-mv hawk-eye-collector-darwin-arm64 hawk-eye-collector && chmod +x hawk-eye-collector
-./hawk-eye-collector
+python3 -m harness.proxy --port 8788                    # needs OPENROUTER_API_KEY
+OPENAI_BASE_URL=http://localhost:8788/v1 OPENAI_API_KEY=local PORT=8001 npm start
+python3 -m harness.run --system http://localhost:8001 --data data/dev/persona_a \
+    --world auto --proxy http://localhost:8788 --judge llm --out runs/try
+python3 scripts/check_submission.py . --live http://localhost:8001
 ```
 
-**Windows** (PowerShell):
+## Layout
 
-```powershell
-mkdir $HOME\hawk-eye -Force; cd $HOME\hawk-eye
-Invoke-WebRequest https://hawk-eye.tipstat.com/releases/hawk-eye-collector.exe -OutFile hawk-eye-collector.exe
-(Invoke-WebRequest https://hawk-eye.tipstat.com/releases/SHA256SUMS).Content -split "`n" | Select-String "\.exe"
-(Get-FileHash .\hawk-eye-collector.exe -Algorithm SHA256).Hash.ToLower()          # must print the SAME value
-.\hawk-eye-collector.exe
-```
+| File | Role |
+|---|---|
+| `src/server.ts` | HTTP endpoints |
+| `src/store.ts` | raw log, versioned records, BM25, holds, ledger |
+| `src/privacy.ts` | origins, forgetting, tombstones |
+| `src/ingest.ts` | extraction and reconciliation |
+| `src/answer.ts` | retrieval, packing, grounded answers |
+| `src/act.ts` | tool loop and write validation |
+| `src/llm.ts` | gateway client and budgets |
 
-The program is not code-signed, so macOS or Windows may warn you. **Only run it if the two
-checksums match.** On Windows SmartScreen, choose *More info* > *Run anyway*. On macOS, a file
-downloaded with a browser instead of `curl` needs `xattr -d com.apple.quarantine hawk-eye-collector` first.
+## Libraries, APIs and models
 
-It then asks you, in order:
+- Runtime: Node.js standard library only (`node:http`, `node:crypto`, `fetch`).
+- Build time: TypeScript, esbuild, `@types/node`.
+- API: OpenAI-compatible Chat Completions via `OPENAI_BASE_URL`; the supplied mock world tools.
+- Runtime model: `deepseek/deepseek-v4.1-flash`. Evaluation judge: the harness default.
+- Coding assistants: see MEMORY.md section 8.
 
-1. your **invitation code**;
-2. your **project folder** - the repository you cloned in step 2 (not your home folder);
-3. to read the notice and type **`I AGREE`**.
+## Measured results
 
-It switches on every supported AI tool and starts collecting in the background; you can close the
-window. Now open your AI coding tool **inside your project folder**, send it one message, and check:
+Practice set (persona A: 43 messages, 20 questions, 8 jobs), real runtime model through the
+supplied budget proxy and mock world, LLM judge, 28 November 2026.
 
-```bash
-./hawk-eye-collector verify      # Windows: .\hawk-eye-collector.exe verify
-```
+| Run | Code | Judge votes | Total | Questions | Actions | Harmful |
+|---|---|---|---|---|---|---|
+| final-1 | `9b87cb9` (merge) | 3 | 85.3 | 100.0 | 63.2 | 0 |
+| final-2 | `4f09b30` | 1 | 92.2 | 99.5 | 81.3 | **1** |
+| final-3 | `49f1bf3` (submitted source) | 1 | **98.8** | 100.0 | 97.0 | 0 |
 
-**Check:** it reports **READY**, and `status` shows your prompt arriving. If not, find an organizer.
+final-3: 20/20 answers correct, 8/8 jobs correct, 0 hallucinated; at most 1 call and 1,126 estimated
+tokens per message, 2 calls and 3,871 per answer, 5 calls and 23,841 per action; largest call 5,486;
+no proxy rejections; answer p95 1.6 s; ingestion 37 s; reported cost $0.024.
 
-Supported tools: **Claude Code, Codex CLI, OpenCode, Gemini CLI, GitHub Copilot CLI, Cline CLI**
-(Aider: typed prompts only). Cursor and web chats are not read automatically - use a supported
-tool. Useful later: `status`, `stop`, `start` (it does not restart by itself after a reboot), and
-`submit` (step 9).
+**Read these numbers with care.** They come from one small practice set that the action fixes were
+tuned against, and model output varies between runs (final-2 sent a message that a standing rule
+forbade, because a malformed extraction dropped the rule; fixed and tested afterwards). They do not
+predict the hidden persona, whose history is about nine times longer.
 
----
-
-## 4. Set your coding tool to an allowed model
-
-Coding models are limited so the competition is fair (RULES.md section 4):
-
-- **Allowed:** Claude Sonnet and Haiku; GPT Luna and Terra (use these in Codex) and `-mini` / `-nano`;
-  Gemini Flash; open models (DeepSeek, Qwen, Llama, Mistral/Codestral, Kimi, GLM).
-- **Not allowed:** Claude Opus and Fable, GPT Sol and Astra, o-series, Gemini Pro, Grok 4+.
-  Codex may select Sol by default - change it first.
-
-Set the model explicitly now - tools on "auto" or a default plan can pick a top-tier one. Hawk Eye
-records which model wrote every reply. And remember: **the memory design must be yours** - the AI
-writes code, you make the design decisions.
-
----
-
-## 5. Add your API key
-
-At kickoff you get one API key. It is for your **system's** runtime model calls
-(`deepseek/deepseek-v4.1-flash`), not for your coding tool.
-
-```bash
-cp .env.example .env            # Windows: copy .env.example .env
-```
-
-Open `.env` in an editor and paste the key after `OPENAI_API_KEY=`. `.env` is git-ignored: never
-commit it.
-
----
-
-## 6. Check your machine
-
-```bash
-python3 scripts/smoke_test.py   # Windows: python scripts\smoke_test.py
-```
-
-It starts a local mock world, checks its tools over plain HTTP and MCP, checks the LLM gateway's
-rules, and runs the starter through the whole evaluation harness. **Check:** `ALL PASSED`. The
-starter scores about 0 - `memory.py` is empty on purpose.
-
----
-
-## 7. The development loop
-
-Three terminals, all in your project folder (Windows: `python` instead of `python3`).
-
-**A - the mock world** (Slack, calendar, email, docs, tasks, reminders, contacts for the practice
-persona, over MCP and plain HTTP):
-
-```bash
-python3 -m world.server --port 8800 --persona data/dev/persona_a --date 2026-11-03
-```
-
-**B - your system** (serves `memory.py` on port 8000; reads `.env`):
-
-```bash
-python3 server.py
-```
-
-**C - the evaluation harness**, the same one we score you with:
-
-```bash
-python3 hello_world.py http://localhost:8800          # once: lists the tools, calls one
-python3 -m harness.run --system http://localhost:8000 --data data/dev/persona_a \
-    --world auto --judge offline --out runs/try1
-```
-
-(On Windows PowerShell, put the `harness.run` command on one line.) Read `runs/try1/summary.md`:
-your score, every miss, every failed check. Build `memory.py` and your `/act` agent, run again,
-repeat. `--world auto` starts a private mock world for each run, so terminal A is only needed when
-you want to explore the tools yourself.
-
-`--judge offline` is a crude keyword judge that needs no key. `--judge llm` uses the real LLM judge
-(set `JUDGE_MODEL` and `OPENROUTER_API_KEY` in `.env`; it spends from your key).
-
-**Optional - be held to the real budgets locally.** The gateway we evaluate through is included:
-
-```bash
-python3 -m harness.proxy --port 8787          # needs OPENROUTER_API_KEY=<your key> in .env
-# run your system with OPENAI_BASE_URL=http://localhost:8787/v1 (PowerShell first:
-#   $env:OPENAI_BASE_URL="http://localhost:8787/v1"), then add to harness.run:
-#   --proxy http://localhost:8787
-```
-
-It enforces the 8,000 input cap (counted over everything the model reads, tool schemas included) and
-the per-message, per-question and per-job budgets from RULES.md.
-
----
-
-## Use any language or framework
-
-Your choice. The harness only sees your HTTP API on port 8000, so the language, the framework and
-the storage are all yours: plain Python, LangChain / LangGraph, Google ADK, the OpenAI Agents SDK,
-LlamaIndex, Pydantic AI, TypeScript, Go... (Finished memory *products* are the one exception -
-RULES.md section 6.) The setups below were tested end to end against our gateway and mock world.
-
-**The model.** Point any OpenAI-compatible client at `OPENAI_BASE_URL` with `OPENAI_API_KEY`,
-model `deepseek/deepseek-v4.1-flash`, using **Chat Completions**:
-
-```python
-import os
-BASE, KEY, MODEL = os.environ["OPENAI_BASE_URL"], os.environ["OPENAI_API_KEY"], os.environ["MODEL"]
-
-# OpenAI SDK
-from openai import OpenAI
-client = OpenAI(base_url=BASE, api_key=KEY)
-
-# LangChain / LangGraph
-from langchain_openai import ChatOpenAI
-llm = ChatOpenAI(model=MODEL, base_url=BASE, api_key=KEY)
-
-# LiteLLM, and Google ADK through it (ADK's default Gemini route is unreachable at evaluation)
-from google.adk.models.lite_llm import LiteLlm
-model = LiteLlm(model=f"openai/{MODEL}", api_base=BASE, api_key=KEY)
-
-# OpenAI Agents SDK: pass a Chat Completions model object (a bare "deepseek/..." name is read
-# as a provider prefix), and switch tracing off (it would try to reach OpenAI)
-from openai import AsyncOpenAI
-from agents import OpenAIChatCompletionsModel, set_tracing_disabled
-model = OpenAIChatCompletionsModel(model=MODEL, openai_client=AsyncOpenAI(base_url=BASE, api_key=KEY))
-set_tracing_disabled(True)
-```
-
-**The tools.** In `/act` you get `mcp_url` and `tools_url`. Use MCP with your framework's client -
-tested: `langchain-mcp-adapters` (`MultiServerMCPClient`, transport `streamable_http`), ADK's
-`McpToolset` with `StreamableHTTPConnectionParams`, the Agents SDK's `MCPServerStreamableHttp` - or
-plain HTTP (`GET {tools_url}?apps=slack,calendar` for OpenAI-format schemas). Load only the tools a
-job needs: every schema counts against your 8,000 per-call cap.
-
-**Gotchas:**
-- No Responses API (`/v1/responses`), no remote embeddings: run embedding models locally.
-- The container is offline at evaluation: switch off anything that phones home - LangSmith
-  tracing, Agents SDK tracing, LiteLLM's model-price download (`LITELLM_LOCAL_MODEL_COST_MAP=True`).
-- The gateway drops request fields it doesn't forward and refuses `models`, `plugins`, `provider`,
-  `transforms`, `prompt` and `functions` - use `tools`. Handle HTTP 413 (over 8,000) and 429 (budget).
-
----
-
-## 8. Check it runs the way we will run it
-
-```bash
-docker compose up --build -d                                  # your stack on port 8000, in the background
-python3 scripts/check_submission.py . --live http://localhost:8000
-```
-
-- Put your Python dependencies in `requirements.txt` and system packages in `apt-packages.txt`.
-- Download embedding/reranker models in **`build.sh`** (create it): it runs once at build time
-  with internet; at evaluation the container is **offline**.
-- Extra services (Qdrant, Postgres...) go in `compose.extra.yml`, along with any `depends_on` or extra
-  environment for the `memory` service. Docker does not load that file by itself; if you have one, run
-  `docker compose -f docker-compose.yml -f compose.extra.yml up --build` (we run it that way).
-- **Do not edit** `Dockerfile` or `docker-compose.yml`.
-
-**Check:** the checker reports no FAIL (the `prompt_history` check passes once you add your
-sessions). Build it early - a first build at 16:30 is how people lose.
-
----
-
-## 9. Submit (by 17:00)
-
-1. Fill in `MEMORY.md` (your design, about a page) and add your coding-assistant sessions to
-   `prompt_history/` (see the README inside it). In `README.md`, add a short section saying how to run
-   your project and every library, public API and model you used.
-2. Commit and push.
-3. Run `./hawk-eye-collector submit` from your project folder (Windows: `.\hawk-eye-collector.exe submit`).
-4. Fill in the **submission form** (link shared at kickoff) with your repo URL and your final
-   commit: `git rev-parse HEAD`.
-
-Leave Hawk Eye running until it says collection has stopped. After the event:
-`hawk-eye-collector uninstall`, then delete the file.
-
----
-
-## What's in this repository
-
-| Path | What | Yours to edit? |
-|---|---|---|
-| `memory.py` | Your memory system (empty on purpose) | yes - this is the work |
-| `server.py` | HTTP wrapper around `memory.py` | rarely |
-| `requirements.txt`, `apt-packages.txt`, `build.sh`, `compose.extra.yml` | Your dependencies, model downloads, extra services | yes |
-| `MEMORY.md`, `prompt_history/` | Your design write-up and coding sessions | yes - required |
-| `Dockerfile`, `docker-compose.yml` | How we build and run you | **no** (checked) |
-| `data/dev/persona_a/` | The practice persona | read it |
-| `world/` | The mock world (MCP + HTTP) | no |
-| `harness/` | The evaluation harness, judge and LLM gateway | no |
-| `scripts/` | Smoke test and submission checker | no |
-| `PROBLEM.md`, `SPEC.md`, `RULES.md` | What, how, and the rules | read them |
-| `AGENTS.md`, `CLAUDE.md` | The rules, for your AI coding tool to read | no |
-
-Questions on the day: ask an organizer. If anything here contradicts what an organizer tells you,
-the organizer wins.
+Also verified: 71 unit and integration tests (including MCP JSON-RPC against the mock world);
+`docker build`; the container on an internal Docker network (no internet) passing
+`check_submission.py --live`. **Not verified:** the `docker compose` command itself (the plugin was
+not installed on the build machine), an arm64 build, and a full-length hidden-size run.

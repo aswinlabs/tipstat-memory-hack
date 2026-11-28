@@ -1,7 +1,9 @@
 # Architecture and implementation plan: memory + action agent (Node.js / TypeScript)
 
 ## Handover notes (read first)
-- **Status:** architecture approved; no implementation started. Implementer: Codex.
+- **Status (28 Nov, integration):** Steps 1-6 are implemented and merged on `dev`; the Step 6 section is
+  appended at the end. The notes below are the original handover; `README.md` has measured results and
+  `MEMORY.md` the design as built, including where it differs from this plan.
 - **Model rule:** set Codex to GPT Luna or Terra (or another allowed model) before the first prompt;
   Sol/Astra are not allowed (RULES.md §4). Follow `AGENTS.md`. Never edit `CLAUDE.md`, `AGENTS.md`,
   `Dockerfile` or `docker-compose.yml`. Commit or push only when the participant asks.
