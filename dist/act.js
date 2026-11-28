@@ -224,7 +224,7 @@ ${memory}` }];
     const semantic = await this.validateWrite(call.name, args, base, now, tools);
     if (semantic) return { state: "skipped", label: `${call.name} (${semantic})`, result: semantic, write };
     const fingerprint = this.fingerprint(now, call.name, args), prior = this.store.getLedger(fingerprint);
-    if (prior?.state === "completed" || prior?.state === "pending") return { state: "skipped", label: `${call.name} (already ${prior.state})`, result: prior.state, write };
+    if (prior && prior.state !== "failed") return { state: "skipped", label: `${call.name} (already ${prior.state})`, result: prior.state, write };
     if (!this.store.beginOperation({ fingerprint, tool: call.name, at: now, state: "pending" })) return { state: "skipped", label: `${call.name} (duplicate)`, result: "duplicate", write };
     const result = await this.invoke(base, call.name, args);
     if (result.ok) {
@@ -232,7 +232,7 @@ ${memory}` }];
       this.store.finishOperation(fingerprint, "completed", id);
       return { state: "completed", label: call.name, result: result.result, write };
     }
-    this.store.finishOperation(fingerprint, "uncertain");
+    this.store.finishOperation(fingerprint, result.uncertain ? "uncertain" : "failed");
     return { state: "failed", label: call.name, result: result.error ?? "tool failed", write };
   }
   async validateWrite(name, args, base, now, tools) {
@@ -291,7 +291,7 @@ ${memory}` }];
       const body = await response.json();
       return response.ok && body.error === void 0 ? { ok: true, result: body.result } : { ok: false, error: typeof body.error === "string" ? body.error : "tool error" };
     } catch {
-      return { ok: false, error: "tool unavailable" };
+      return { ok: false, error: "tool unavailable; it may or may not have happened", uncertain: true };
     }
   }
   fingerprint(now, tool, args) {

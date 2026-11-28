@@ -164,7 +164,7 @@ var MemoryStore = class {
   }
   beginOperation(entry) {
     const old = this.ledger.get(entry.fingerprint);
-    if (old?.state === "pending" || old?.state === "completed") return false;
+    if (old && old.state !== "failed") return false;
     this.ledger.set(entry.fingerprint, clone(entry));
     return true;
   }

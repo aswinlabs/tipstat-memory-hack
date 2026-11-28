@@ -66,3 +66,22 @@ test("uses memory-only travel buffers to block a calendar-free conflict", async 
     const result = await actioner.act("Schedule a meeting on Friday", { toolsUrl: "http://tools" }); assert.match(result.reply, /conflicts/i); assert.equal(creates, 0);
   } finally { restore(); }
 });
+
+test("never repeats a write whose response was lost", async () => {
+  let writes = 0, modelCalls = 0;
+  const { actioner, restore } = setup(async url => {
+    if (String(url).includes("chat/completions")) {
+      modelCalls += 1;
+      const message = modelCalls % 2 ? { content: "", tool_calls: [{ function: { name: "reminders_create", arguments: JSON.stringify({ text: "Pay rent", due: "2026-11-11T09:00:00+05:30" }) } }] } : { content: "Done" };
+      return new Response(JSON.stringify({ choices: [{ message }] }), { status: 200 });
+    }
+    if (String(url).startsWith("http://tools?")) return new Response(JSON.stringify({ tools: [schema("reminders_create", { text: { type: "string" }, due: { type: "string" } }, ["text", "due"])] }));
+    if (String(url).endsWith("/reminders_create")) { writes += 1; throw new Error("connection lost"); }
+    throw new Error(`unexpected ${url}`);
+  });
+  try {
+    await actioner.act("Remind me tomorrow to pay rent", { toolsUrl: "http://tools" });
+    const second = await actioner.act("Remind me tomorrow to pay rent", { toolsUrl: "http://tools" });
+    assert.match(second.reply, /already uncertain/i); assert.equal(writes, 1);
+  } finally { restore(); }
+});

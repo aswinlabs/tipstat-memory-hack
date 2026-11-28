@@ -89,7 +89,7 @@ export class MemoryStore {
   getLedger(fingerprint: string): LedgerEntry | undefined { const entry = this.ledger.get(fingerprint); return entry && clone(entry); }
   beginOperation(entry: LedgerEntry): boolean {
     const old = this.ledger.get(entry.fingerprint);
-    if (old?.state === "pending" || old?.state === "completed") return false;
+    if (old && old.state !== "failed") return false;
     this.ledger.set(entry.fingerprint, clone(entry)); return true;
   }
   finishOperation(fingerprint: string, state: LedgerEntry["state"], resultId?: string): void {

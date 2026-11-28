@@ -5,7 +5,7 @@ import { decoded, fold, MemoryStore } from "./store";
 
 type Json = Record<string, unknown>;
 type Tool = { name: string; description?: string; parameters: { type?: string; properties?: Record<string, { type?: string; items?: { type?: string } }>; required?: string[]; additionalProperties?: boolean } };
-type CallResult = { ok: boolean; result?: unknown; error?: string };
+type CallResult = { ok: boolean; result?: unknown; error?: string; uncertain?: boolean };
 export interface ActionResult { reply: string; trace: object[]; }
 
 const MAX_MEMORY = 8_000, MAX_CALL_TOKENS = 7_400, MAX_RESULT = 2_400, TOOL_TIMEOUT = 8_000;
@@ -112,14 +112,15 @@ export class Actioner {
     const semantic = await this.validateWrite(call.name, args, base, now, tools);
     if (semantic) return { state: "skipped", label: `${call.name} (${semantic})`, result: semantic, write };
     const fingerprint = this.fingerprint(now, call.name, args), prior = this.store.getLedger(fingerprint);
-    if (prior?.state === "completed" || prior?.state === "pending") return { state: "skipped", label: `${call.name} (already ${prior.state})`, result: prior.state, write };
+    if (prior && prior.state !== "failed") return { state: "skipped", label: `${call.name} (already ${prior.state})`, result: prior.state, write };
     if (!this.store.beginOperation({ fingerprint, tool: call.name, at: now, state: "pending" })) return { state: "skipped", label: `${call.name} (duplicate)`, result: "duplicate", write };
     const result = await this.invoke(base, call.name, args);
     if (result.ok) {
       const id = resultId(result.result); this.store.finishOperation(fingerprint, "completed", id);
       return { state: "completed", label: call.name, result: result.result, write };
     }
-    this.store.finishOperation(fingerprint, "uncertain");
+    // A rejected call changed nothing and may be corrected; a lost response is never repeated.
+    this.store.finishOperation(fingerprint, result.uncertain ? "uncertain" : "failed");
     return { state: "failed", label: call.name, result: result.error ?? "tool failed", write };
   }
 
@@ -174,7 +175,7 @@ export class Actioner {
       const response = await fetch(`${base.replace(/\/$/u, "")}/${encodeURIComponent(name)}`, { signal: AbortSignal.timeout(TOOL_TIMEOUT), method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(args) });
       const body = await response.json() as { result?: unknown; error?: unknown };
       return response.ok && body.error === undefined ? { ok: true, result: body.result } : { ok: false, error: typeof body.error === "string" ? body.error : "tool error" };
-    } catch { return { ok: false, error: "tool unavailable" }; }
+    } catch { return { ok: false, error: "tool unavailable; it may or may not have happened", uncertain: true }; }
   }
 
   private fingerprint(now: string, tool: string, args: Json): string { return createHmac("sha256", this.ledgerKey).update(`${now}\0${tool}\0${stable(args)}`).digest("hex"); }
