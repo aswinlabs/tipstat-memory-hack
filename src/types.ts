@@ -22,6 +22,7 @@ export interface ResolvedChange<T extends RecordType = RecordType> { recordId: s
 export interface SearchFilters { at?: string; types?: RecordType[]; includeStubs?: boolean; limit?: number; }
 export interface SearchHit { type: "raw" | "record"; id: string; score: number; text: string; sources: Source[]; }
 export interface Tombstone { id: string; createdAt: string; fingerprints: string[]; fingerprintGroups: string[][]; messageIds: string[]; threadIds: string[]; appIds: string[]; }
+export interface LedgerEntry { fingerprint: string; tool: string; at: string; resultId?: string; state: "pending" | "completed" | "failed" | "uncertain"; }
 // Produced by the existing extraction call in Step 4. It is deliberately
 // transient: privacy validates it against the original direct-user span before
 // it can affect storage.

@@ -1,4 +1,4 @@
-import { type Change, type CurrentState, type MemoryRecord, type Origin, type RawMessage, type RecordType, type ResolvedChange, type SearchFilters, type SearchHit, type Source, type Tombstone, type Version } from "./types";
+import { type Change, type CurrentState, type LedgerEntry, type MemoryRecord, type Origin, type RawMessage, type RecordType, type ResolvedChange, type SearchFilters, type SearchHit, type Source, type Tombstone, type Version } from "./types";
 
 const PREFIX: Record<string, string> = { calendar: "calendar", task: "task", reminder: "reminder", person: "person", slack: "slack", email: "email", doc: "doc" };
 const K1 = 1.2, B = 0.75;
@@ -65,9 +65,10 @@ export class MemoryStore {
   private latest?: string;
   private tombstones = new Map<string, Tombstone>();
   private held = new Set<string>();
+  private ledger = new Map<string, LedgerEntry>();
   private contentGuard?: (text: string) => boolean;
 
-  reset(): void { this.raws.clear(); this.records.clear(); this.tombstones.clear(); this.held.clear(); this.index = { docs: new Map(), df: new Map(), averageLength: 0 }; this.indexedAt = undefined; this.latest = undefined; }
+  reset(): void { this.raws.clear(); this.records.clear(); this.tombstones.clear(); this.held.clear(); this.ledger.clear(); this.index = { docs: new Map(), df: new Map(), averageLength: 0 }; this.indexedAt = undefined; this.latest = undefined; }
   now(): string | undefined { return this.latest; }
   advanceTime(at: string): void {
     const latest = maxTime(this.latest, at);
@@ -85,6 +86,16 @@ export class MemoryStore {
   setContentGuard(guard: (text: string) => boolean): void { this.contentGuard = guard; }
   hold(ids: string[]): void { for (const id of ids) this.held.add(id); this.indexedAt = undefined; }
   heldIds(): string[] { return [...this.held]; }
+  getLedger(fingerprint: string): LedgerEntry | undefined { const entry = this.ledger.get(fingerprint); return entry && clone(entry); }
+  beginOperation(entry: LedgerEntry): boolean {
+    const old = this.ledger.get(entry.fingerprint);
+    if (old?.state === "pending" || old?.state === "completed") return false;
+    this.ledger.set(entry.fingerprint, clone(entry)); return true;
+  }
+  finishOperation(fingerprint: string, state: LedgerEntry["state"], resultId?: string): void {
+    const old = this.ledger.get(fingerprint); if (!old) return;
+    this.ledger.set(fingerprint, { ...old, state, ...(resultId ? { resultId } : {}) });
+  }
   replacePrivacyState(raws: RawMessage[], records: MemoryRecord[], at?: string, renamed = new Map<string, string>()): void {
     const nextRaws = new Map(raws.map(raw => [raw.id, clone(raw)])), nextRecords = new Map(records.map(record => [record.id, clone(record)]));
     for (const raw of nextRaws.values()) validateRaw(raw);

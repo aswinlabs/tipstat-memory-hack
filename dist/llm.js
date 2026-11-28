@@ -26,7 +26,8 @@ __export(llm_exports, {
 });
 module.exports = __toCommonJS(llm_exports);
 function estimateTokens(request) {
-  return request.messages.reduce((total, message) => total + [...message.content].reduce((n, char) => n + (char.charCodeAt(0) > 127 ? 1 : 0.25), 0), 0) + 32;
+  const text = [...request.messages.map((message) => message.content), request.tools ? JSON.stringify(request.tools) : ""].join("");
+  return [...text].reduce((n, char) => n + (char.charCodeAt(0) > 127 ? 1 : 0.25), 0) + 32;
 }
 function newBudget(kind) {
   const limit = kind === "message" ? 1e4 : kind === "answer" ? 4e3 : 6e4;
@@ -42,10 +43,15 @@ async function chat(budget, request) {
   if (!base || !key) return { ok: false, error: "network", used };
   const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), Math.max(1, Math.min(18e3, budget.deadline - Date.now() - 4e3)));
   try {
-    const response = await fetch(`${base.replace(/\/$/u, "")}/chat/completions`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` }, body: JSON.stringify({ model: "deepseek/deepseek-v4.1-flash", messages: request.messages, temperature: 0, max_tokens: request.maxTokens ?? 2e3, reasoning: { effort: "none" } }), signal: controller.signal });
+    const response = await fetch(`${base.replace(/\/$/u, "")}/chat/completions`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` }, body: JSON.stringify({ model: "deepseek/deepseek-v4.1-flash", messages: request.messages, ...request.tools ? { tools: request.tools } : {}, temperature: 0, max_tokens: request.maxTokens ?? 2e3, reasoning: { effort: "none" } }), signal: controller.signal });
     const json = await response.json();
-    const text = json.choices?.[0]?.message?.content;
-    return typeof text === "string" ? { ok: true, text, used } : { ok: false, error: "invalid", used };
+    const message = json.choices?.[0]?.message, text = message?.content;
+    const toolCalls = Array.isArray(message?.tool_calls) ? message.tool_calls.flatMap((call) => {
+      if (!call || typeof call !== "object") return [];
+      const fn = call.function;
+      return fn && typeof fn === "object" && typeof fn.name === "string" && typeof fn.arguments === "string" ? [{ id: typeof call.id === "string" ? call.id : void 0, name: fn.name, arguments: fn.arguments }] : [];
+    }) : [];
+    return typeof text === "string" || toolCalls.length ? { ok: true, text: typeof text === "string" ? text : "", toolCalls, used } : { ok: false, error: "invalid", used };
   } catch (error) {
     return { ok: false, error: error instanceof DOMException && error.name === "AbortError" ? "timeout" : "network", used };
   } finally {

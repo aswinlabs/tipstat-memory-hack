@@ -101,12 +101,14 @@ var MemoryStore = class {
     this.index = { docs: /* @__PURE__ */ new Map(), df: /* @__PURE__ */ new Map(), averageLength: 0 };
     this.tombstones = /* @__PURE__ */ new Map();
     this.held = /* @__PURE__ */ new Set();
+    this.ledger = /* @__PURE__ */ new Map();
   }
   reset() {
     this.raws.clear();
     this.records.clear();
     this.tombstones.clear();
     this.held.clear();
+    this.ledger.clear();
     this.index = { docs: /* @__PURE__ */ new Map(), df: /* @__PURE__ */ new Map(), averageLength: 0 };
     this.indexedAt = void 0;
     this.latest = void 0;
@@ -155,6 +157,21 @@ var MemoryStore = class {
   }
   heldIds() {
     return [...this.held];
+  }
+  getLedger(fingerprint) {
+    const entry = this.ledger.get(fingerprint);
+    return entry && clone(entry);
+  }
+  beginOperation(entry) {
+    const old = this.ledger.get(entry.fingerprint);
+    if (old?.state === "pending" || old?.state === "completed") return false;
+    this.ledger.set(entry.fingerprint, clone(entry));
+    return true;
+  }
+  finishOperation(fingerprint, state, resultId) {
+    const old = this.ledger.get(fingerprint);
+    if (!old) return;
+    this.ledger.set(fingerprint, { ...old, state, ...resultId ? { resultId } : {} });
   }
   replacePrivacyState(raws, records, at, renamed = /* @__PURE__ */ new Map()) {
     const nextRaws = new Map(raws.map((raw) => [raw.id, clone(raw)])), nextRecords = new Map(records.map((record) => [record.id, clone(record)]));
