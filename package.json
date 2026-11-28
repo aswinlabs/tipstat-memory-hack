@@ -5,8 +5,8 @@
   "main": "index.js",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "npm run typecheck && esbuild src/server.ts --bundle --platform=node --target=node20 --format=cjs --outfile=dist/server.js",
-    "test": "npm run build && node --test test/server.test.js",
+    "build": "npm run typecheck && esbuild src/server.ts --bundle --platform=node --target=node20 --format=cjs --outfile=dist/server.js && esbuild src/store.ts --bundle --platform=node --target=node20 --format=cjs --outfile=dist/store.js",
+    "test": "npm run build && node --test test/*.test.js",
     "start": "node dist/server.js"
   },
   "repository": {

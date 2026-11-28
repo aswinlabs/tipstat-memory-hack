@@ -1,5 +1,7 @@
 import { createServer } from "node:http";
+import { MemoryStore } from "./store";
 
+const memory = new MemoryStore();
 const server = createServer((request, response) => {
   const send = (status: number, body: object) => {
     response.writeHead(status, { "Content-Type": "application/json" });
@@ -22,7 +24,7 @@ const server = createServer((request, response) => {
     try {
       const input = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
       switch (request.url) {
-        case "/reset": send(200, { ok: true }); break;
+        case "/reset": memory.reset(); send(200, { ok: true }); break;
         case "/message":
           if (!("message" in input)) throw new Error("missing message");
           send(200, { ok: true }); break;
