@@ -3,11 +3,13 @@ import { PrivacyService } from "./privacy";
 import { MemoryStore } from "./store";
 import { Ingestor } from "./ingest";
 import { ABSTAIN, Answerer } from "./answer";
+import { Actioner } from "./act";
 
 const memory = new MemoryStore();
 const privacy = new PrivacyService(memory);
 const ingestor = new Ingestor(memory, privacy);
 const answerer = new Answerer(memory, privacy);
+const actioner = new Actioner(memory, privacy);
 const server = createServer((request, response) => {
   const send = (status: number, body: object) => {
     response.writeHead(status, { "Content-Type": "application/json" });
@@ -42,7 +44,10 @@ const server = createServer((request, response) => {
           send(200, await answerer.answer(String(input.question))); break;
         case "/act":
           if (!("request" in input)) throw new Error("missing request");
-          send(200, { reply: abstention, trace: [] }); break;
+          send(200, await actioner.act(String(input.request), {
+            toolsUrl: typeof input.tools_url === "string" ? input.tools_url : undefined,
+            mcpUrl: typeof input.mcp_url === "string" ? input.mcp_url : undefined,
+          })); break;
         default: send(404, { error: "not found" });
       }
     } catch {

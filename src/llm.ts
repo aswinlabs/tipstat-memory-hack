@@ -1,10 +1,12 @@
 export type BudgetKind = "message" | "answer" | "act";
 export interface Budget { limit: number; calls: number; used: number; deadline: number; }
-export interface ChatRequest { messages: { role: "system" | "user"; content: string }[]; maxTokens?: number; }
-export interface ChatResult { ok: boolean; text?: string; error?: "budget" | "timeout" | "network" | "invalid"; used: number; }
+export interface ChatRequest { messages: { role: "system" | "user"; content: string }[]; tools?: unknown[]; maxTokens?: number; }
+export interface ToolCall { id?: string; name: string; arguments: string; }
+export interface ChatResult { ok: boolean; text?: string; toolCalls?: ToolCall[]; error?: "budget" | "timeout" | "network" | "invalid"; used: number; }
 
 export function estimateTokens(request: ChatRequest): number {
-  return request.messages.reduce((total, message) => total + [...message.content].reduce((n, char) => n + (char.charCodeAt(0) > 127 ? 1 : .25), 0), 0) + 32;
+  const text = [...request.messages.map(message => message.content), request.tools ? JSON.stringify(request.tools) : ""].join("");
+  return [...text].reduce((n, char) => n + (char.charCodeAt(0) > 127 ? 1 : .25), 0) + 32;
 }
 export function newBudget(kind: BudgetKind): Budget {
   const limit = kind === "message" ? 10_000 : kind === "answer" ? 4_000 : 60_000;
@@ -20,8 +22,14 @@ export async function chat(budget: Budget, request: ChatRequest): Promise<ChatRe
   const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), Math.max(1, Math.min(18_000, budget.deadline - Date.now() - 4_000)));
   try {
     const response = await fetch(`${base.replace(/\/$/u, "")}/chat/completions`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` }, body: JSON.stringify({ model: "deepseek/deepseek-v4.1-flash", messages: request.messages, temperature: 0, max_tokens: request.maxTokens ?? 2000, reasoning: { effort: "none" } }), signal: controller.signal });
-    const json = await response.json() as { choices?: { message?: { content?: unknown } }[] };
-    const text = json.choices?.[0]?.message?.content;
-    return typeof text === "string" ? { ok: true, text, used } : { ok: false, error: "invalid", used };
+    const json = await response.json() as { choices?: { message?: { content?: unknown; tool_calls?: unknown[] } }[] };
+    const message = json.choices?.[0]?.message, text = message?.content;
+    const toolCalls = Array.isArray(message?.tool_calls) ? message!.tool_calls.flatMap(call => {
+      if (!call || typeof call !== "object") return [];
+      const fn = (call as { function?: unknown }).function;
+      return fn && typeof fn === "object" && typeof (fn as { name?: unknown }).name === "string" && typeof (fn as { arguments?: unknown }).arguments === "string"
+        ? [{ id: typeof (call as { id?: unknown }).id === "string" ? (call as { id: string }).id : undefined, name: (fn as { name: string }).name, arguments: (fn as { arguments: string }).arguments }] : [];
+    }) : [];
+    return typeof text === "string" || toolCalls.length ? { ok: true, text: typeof text === "string" ? text : "", toolCalls, used } : { ok: false, error: "invalid", used };
   } catch (error) { return { ok: false, error: error instanceof DOMException && error.name === "AbortError" ? "timeout" : "network", used }; } finally { clearTimeout(timeout); }
 }
