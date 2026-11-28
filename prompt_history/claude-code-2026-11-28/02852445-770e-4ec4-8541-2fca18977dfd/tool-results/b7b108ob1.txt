@@ -1,0 +1,656 @@
+"""LLM gateway that sits between a submission and OpenRouter during evaluation.
+
+What it enforces
+  - model allowlist           (ALLOWED_MODELS in .env)
+  - request-field allowlist   OpenRouter extras that would route around the rules are
+                              refused: `models` (fallback to other models), `plugins`
+                              (web search, file parsing), `provider`, `transforms`
+                              (middle-out compression), `prompt`, legacy `functions` ...
+  - text-only content         image/file/audio parts are refused: they carry tokens the
+                              cap cannot see
+  - max input tokens per call (MAX_INPUT_TOKENS, default 8000). Counted over EVERYTHING the
+                              model reads: message text, tool-call arguments, tool results,
+                              names, the `tools` schemas and `response_format`. Non-ASCII
+                              characters count as one token each (see common.approx_tokens).
+                              The estimate is the enforced, documented metric. After the
+                              call the upstream's real prompt_tokens are checked too, as a
+                              last resort: over MAX_INPUT_TOKENS x MAX_INPUT_TOLERANCE (2x)
+                              the response is withheld (413). Real counts run 1.1-1.7x the
+                              estimate on ordinary JSON-heavy agent prompts, so the margin
+                              only catches deliberate packing, never honest use.
+  - max output tokens         (MAX_OUTPUT_TOKENS, default 4096; larger max_tokens is clamped)
+  - n = 1                     several completions per call would dodge the call budget
+  - per-window budgets        the harness opens a window per question / action / message with a CALL budget and an INPUT-TOKEN budget (429 beyond)
+  - no streaming              (keeps accounting simple)
+  - reasoning effort          (REASONING_EFFORT, default "none"; the allowed model is a
+                               reasoning model and otherwise returns empty content)
+  - the real API key never enters the participant's container
+
+What it records (for the judge and the leaderboard)
+  - every call: model, tokens, cost, clipped request/response, latency, window
+  - totals via GET /usage, per window via GET /calls?since=<mark>
+
+Run one proxy per submission being evaluated (different ports):
+  python -m harness.proxy --port 8787 --log runs/alice/llm_calls.jsonl
+
+The submission is started with:
+  OPENAI_BASE_URL=http://<host>:8787/v1  OPENAI_API_KEY=anything
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+from .common import approx_tokens, env
+
+LOCK = threading.Lock()
+STATE = {"calls": [], "seq": 0,
+         "win": {"label": "", "phase": "", "calls": 0, "tokens": 0, "budget": 0, "token_budget": 0},
+         "usage": {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
+                   "cost_usd": 0.0, "rejected": 0, "over_budget": 0, "over_cap_actual": 0}}
+CFG: dict = {}
+
+CHAT_FIELDS = {"model", "messages", "max_tokens", "max_completion_tokens", "temperature", "top_p", "top_k",
+               "stop", "tools", "tool_choice", "parallel_tool_calls", "response_format", "seed",
+               "frequency_penalty", "presence_penalty", "repetition_penalty", "min_p", "n", "user",
+               "logprobs", "top_logprobs", "logit_bias", "stream", "reasoning", "usage"}
+EMBED_FIELDS = {"model", "input", "encoding_format", "dimensions", "user"}
+MSG_FIELDS = {"role", "content", "name", "tool_calls", "tool_call_id"}
+# Fields that would route around the rules: refused with a clear error. Anything else a
+# framework adds (stream_options, store, metadata, service_tier; on replayed messages
+# annotations, audio, refusal, reasoning, reasoning_details ...) is STRIPPED before the
+# request goes upstream, so it can neither break a framework nor carry hidden context.
+REFUSED_FIELDS = {"models", "plugins", "provider", "transforms", "route", "prompt", "functions",
+                  "function_call", "prediction", "web_search_options"}
+
+
+def _clip(s: str, n: int) -> str:
+    return s if len(s) <= n else s[:n] + "..."
+
+
+def _msg_text(m: dict) -> str:
+    c = m.get("content", "")
+    if isinstance(c, list):
+        c = " ".join(p.get("text", "") for p in c if isinstance(p, dict))
+    return str(c or "")
+
+
+def _strip(req: dict, allowed: set) -> list[str]:
+    """Drop fields the gateway does not forward; return what was dropped."""
+    dropped = sorted(k for k in req if k not in allowed)
+    for k in dropped:
+        req.pop(k)
+    for m in req.get("messages") or []:
+        if isinstance(m, dict):
+            extra = [k for k in m if k not in MSG_FIELDS]
+            for k in extra:
+                m.pop(k)
+            dropped += [f"messages[].{k}" for k in extra if f"messages[].{k}" not in dropped]
+    return dropped
+
+
+def _validate_chat(req: dict) -> str | None:
+    """Return a refusal reason, or None if the request is acceptable."""
+    refused = sorted(set(req) & REFUSED_FIELDS)
+    if refused:
+        return (f"request field(s) {refused} are not allowed during evaluation "
+                f"(use `tools` for function calling)")
+    if req.get("n", 1) not in (1, None):
+        return "n must be 1: one completion per call"
+    msgs = req.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        return "messages must be a non-empty list"
+    for m in msgs:
+        if not isinstance(m, dict):
+            return "every message must be an object"
+        c = m.get("content")
+        if isinstance(c, list):
+            for part in c:
+                if not isinstance(part, dict) or part.get("type", "text") != "text":
+                    return "only text content parts are allowed (no images, files or audio)"
+        elif c is not None and not isinstance(c, str):
+            return "message content must be a string or a list of text parts"
+    return None
+
+
+def billable_text(req: dict, embeddings: bool = False) -> str:
+    """Everything the model will read, as one string, for the input cap."""
+    if embeddings:
+        inp = req.get("input", "")
+        return " ".join(map(str, inp)) if isinstance(inp, list) else str(inp)
+    parts = []
+    for m in req.get("messages", []):
+        parts.append(_msg_text(m))
+        for k in ("name", "tool_call_id"):
+            if m.get(k):
+                parts.append(str(m[k]))
+        if m.get("tool_calls"):
+            parts.append(json.dumps(m["tool_calls"], ensure_ascii=False))
+    for k in ("tools", "response_format", "stop", "tool_choice"):
+        if req.get(k):
+            parts.append(json.dumps(req[k], ensure_ascii=False))
+    return " ".join(parts)
+
+
+def _mock_response(path: str, req: dict, est: int) -> tuple[int, dict]:
+    """Canned upstream reply for --mock runs (Docker dry runs with no API key, no spend)."""
+    model = req.get("model", "")
+    if path.endswith("embeddings"):
+        inp = req.get("input", "")
+        n = len(inp) if isinstance(inp, list) else 1
+        return 200, {"object": "list", "model": model,
+                     "data": [{"object": "embedding", "index": i, "embedding": [0.0] * 8} for i in range(n)],
+                     "usage": {"prompt_tokens": est, "total_tokens": est}}
+    return 200, {"id": "mock-0", "object": "chat.completion", "model": model,
+                 "choices": [{"index": 0, "finish_reason": "stop",
+                              "message": {"role": "assistant",
+                                          "content": "[mock proxy] no upstream model was called in this run."}}],
+                 "usage": {"prompt_tokens": est, "completion_tokens": 12,
+                           "total_tokens": est + 12, "cost": 0.0}}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):  # quiet
+        pass
+
+    def _send(self, code: int, obj: dict) -> None:
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _reject(self, msg: str, code: int = 400) -> None:
+        with LOCK:
+            STATE["usage"]["rejected"] += 1
+        self._send(code, {"error": {"message": f"[hackathon proxy] {msg}", "type": "proxy_rejected", "code": code}})
+
+    # ------------------------------------------------------------- GET ----
+    def do_GET(self):
+        u = urlparse(self.path)
+        if u.path == "/usage":
+            with LOCK:
+                return self._send(200, dict(STATE["usage"]))
+        if u.path == "/calls":
+            since = int(parse_qs(u.query).get("since", ["0"])[0])
+            with LOCK:
+                return self._send(200, {"calls": [c for c in STATE["calls"] if c["seq"] > since]})
+        if u.path == "/window":
+            with LOCK:
+                return self._send(200, dict(STATE["win"]))
+        if u.path in ("/health", "/v1/models"):
+            # OpenAI-shaped, so SDKs and frameworks that list models are happy too.
+            return self._send(200, {"object": "list", "ok": True, "allowed_models": CFG["allowed"],
+                                    "max_input_tokens": CFG["max_input"],
+                                    "data": [{"id": m, "object": "model", "owned_by": "hackathon"}
+                                             for m in CFG["allowed"]]})
+        self._send(404, {"error": "not found"})
+
+    # ------------------------------------------------------------ POST ----
+    def do_POST(self):
+        u = urlparse(self.path)
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b"{}"
+        if u.path == "/usage/reset":
+            with LOCK:
+                STATE["calls"].clear()
+                STATE["usage"] = {k: 0 if k != "cost_usd" else 0.0 for k in STATE["usage"]}
+            return self._send(200, {"ok": True})
+        if u.path == "/calls/mark":
+            # The harness opens a window per message / question / action. The 8K cap
+            # stops one giant prompt; the call and token budgets stop nine small ones.
+            try:
+                b = json.loads(raw or b"{}")
+            except Exception:
+                b = {}
+            win = {"label": str(b.get("label", "")), "phase": str(b.get("phase", "")), "calls": 0, "tokens": 0,
+                   "budget": int(b.get("budget", 0) or 0), "token_budget": int(b.get("token_budget", 0) or 0)}
+            with LOCK:
+                STATE["win"] = win
+                return self._send(200, {"mark": STATE["seq"], **win})
+        if u.path not in ("/v1/chat/completions", "/v1/embeddings"):
+            hint = (" The Responses API is not available: use Chat Completions (OpenAI Agents SDK: "
+                    "set_default_openai_api('chat_completions') or OpenAIChatCompletionsModel).")                 if "responses" in u.path else ""
+            return self._send(404, {"error": {"message": "[hackathon proxy] only /v1/chat/completions (and "
+                                              "/v1/embeddings for allowed models) are proxied." + hint,
+                                              "type": "proxy_rejected", "code": 404}})
+        try:
+            req = json.loads(raw)
+        except json.JSONDecodeError:
+            return self._reject("invalid JSON body")
+        if not isinstance(req, dict):
+            return self._reject("request body must be a JSON object")
+        is_chat = u.path.endswith("chat/completions")
+
+        # The allowed model is a reasoning model: left alone it spends the whole
+        # max_tokens budget on reasoning and returns EMPTY content. That has nothing to do
+        # with memory design, so the gateway settles it the same way for everyone.
+        if is_chat and CFG.get("reasoning") and "reasoning" not in req:
+            req["reasoning"] = {"effort": CFG["reasoning"]}
+
+        model = req.get("model", "")
+        if model not in CFG["allowed"]:
+            return self._reject(f"model '{model}' is not allowed. Allowed: {CFG['allowed']}", 403)
+        if req.get("stream"):
+            return self._reject("streaming is disabled during evaluation; set stream=false")
+        if is_chat:
+            why = _validate_chat(req)
+            if why:
+                return self._reject(why, 400)
+            req["__stripped"] = _strip(req, CHAT_FIELDS)
+            for k in ("max_tokens", "max_completion_tokens"):
+                if isinstance(req.get(k), int) and req[k] > CFG["max_output"]:
+                    req[k] = CFG["max_output"]
+            if "max_tokens" not in req and "max_completion_tokens" not in req:
+                req["max_tokens"] = CFG["max_output"]
+        else:
+            req["__stripped"] = _strip(req, EMBED_FIELDS)
+        self._stripped = req.pop("__stripped", [])
+        est = approx_tokens(billable_text(req, embeddings=not is_chat))
+        if est > CFG["max_input"]:
+            return self._reject(f"request is ~{est} input tokens (messages + tool calls + tool schemas); "
+                                f"the cap is {CFG['max_input']} per call", 413)
+
+        with LOCK:
+            w = STATE["win"]
+            if w["budget"] and w["calls"] + 1 > w["budget"]:
+                STATE["usage"]["over_budget"] += 1
+                over = f"call budget exhausted: {w['budget']} model calls are allowed for this {w['phase'] or 'window'}"
+            elif w["token_budget"] and w["tokens"] + est > w["token_budget"]:
+                STATE["usage"]["over_budget"] += 1
+                over = (f"input-token budget exhausted: {w['tokens']} of {w['token_budget']} tokens already used "
+                        f"in this {w['phase'] or 'window'}, this call needs ~{est}")
+            else:
+                over = None
+                w["calls"] += 1
+                w["tokens"] += est
+        if over:
+            return self._reject(over + ". Retrieve less, not more.", 429)
+
+        t0 = time.time()
+        if CFG.get("mock"):
+            status, mock_out = _mock_response(u.path, req, est)
+            body = json.dumps(mock_out).encode()
+            self._record_and_send(u.path, req, model, status, body, t0, est, w)
+            return
+        upstream = urllib.request.Request(CFG["base"] + u.path.replace("/v1", "", 1), data=json.dumps(req).encode(),
+                                          method="POST")
+        upstream.add_header("Content-Type", "application/json")
+        upstream.add_header("Authorization", f"Bearer {CFG['key']}")
+        try:
+            with urllib.request.urlopen(upstream, timeout=CFG["timeout"]) as r:
+                status, body = r.status, r.read()
+        except urllib.error.HTTPError as e:
+            status, body = e.code, e.read()
+        except Exception as e:
+            return self._send(502, {"error": {"message": f"[hackathon proxy] upstream error: {e}"}})
+
+        self._record_and_send(u.path, req, model, status, body, t0, est, w)
+
+    # ------------------------------------------------- record + respond ----
+    def _record_and_send(self, path: str, req: dict, model: str, status: int, body: bytes,
+                         t0: float, est: int, win: dict) -> None:
+        try:
+            out = json.loads(body)
+        except json.JSONDecodeError:
+            out = {}
+        usage = out.get("usage") or {}
+        actual = int(usage.get("prompt_tokens") or est)
+        msgs = req.get("messages", [])
+        with LOCK:
+            w = dict(win)  # windows are charged the estimate, the documented metric
+        withheld = status == 200 and actual > CFG["max_input"] * CFG["tolerance"]
+        call = {
+            "model": model, "endpoint": path, "status": 413 if withheld else status,
+            "latency_s": round(time.time() - t0, 2),
+            "prompt_tokens": actual, "estimated_tokens": est,
+            "completion_tokens": usage.get("completion_tokens", 0),
+            "cost_usd": float(usage.get("cost", 0) or 0),
+            "window": w["label"], "phase": w["phase"],
+            "stripped": getattr(self, "_stripped", []),
+            "system": _clip(next((_msg_text(m) for m in msgs if m.get("role") == "system"), ""), 300),
+            "last_user": _clip(next((_msg_text(m) for m in reversed(msgs) if m.get("role") == "user"), ""), 600),
+            "tools": [t.get("function", {}).get("name") for t in req.get("tools", []) if isinstance(t, dict)],
+            "response": _clip(json.dumps(out.get("choices", [{}])[0].get("message", {}), ensure_ascii=False), 600)
+            if path.endswith("chat/completions") else "(embedding)",
+        }
+        if withheld:
+            call["response"] = "(withheld: over the input cap by real token count)"
+        with LOCK:
+            STATE["seq"] += 1
+            call["seq"] = STATE["seq"]
+            call["ts"] = time.time()
+            STATE["calls"].append(call)
+            us = STATE["usage"]
+            us["calls"] += 1
+            us["prompt_tokens"] += call["prompt_tokens"]
+            us["completion_tokens"] += call["completion_tokens"]
+            us["cost_usd"] = round(us["cost_usd"] + call["cost_usd"], 6)
+            if withheld:
+                us["over_cap_actual"] += 1
+            if CFG["log"]:
+                with open(CFG["log"], "a") as f:
+                    f.write(json.dumps(call, ensure_ascii=False) + "\n")
+        if withheld:
+            return self._send(413, {"error": {
+                "message": f"[hackathon proxy] the model read {actual} prompt tokens; the cap is {CFG['max_input']} "
+                           f"per call (estimate was {est}). Response withheld.",
+                "type": "proxy_rejected", "code": 413}})
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--port", type=int, default=8787)
+    p.add_argument("--log", default=None, help="Append every call to this JSONL file")
+    p.add_argument("--mock", action="store_true",
+                   help="Answer locally instead of calling OpenRouter (dry runs: no key, no spend)")
+    a = p.parse_args(argv)
+    CFG.update({
+        "key": "mock" if a.mock else env("OPENROUTER_API_KEY"),
+        "mock": a.mock,
+        "base": env("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/"),
+        "allowed": [m.strip() for m in env("ALLOWED_MODELS", "deepseek/deepseek-v4.1-flash").split(",") if m.strip()],
+        "max_input": int(env("MAX_INPUT_TOKENS", "8000")),
+        "tolerance": float(env("MAX_INPUT_TOLERANCE", "2.0")),
+        "max_output": int(env("MAX_OUTPUT_TOKENS", "4096")),
+        "reasoning": env("REASONING_EFFORT", "none").strip().lower(),
+        "timeout": float(env("PROXY_UPSTREAM_TIMEOUT", "120")),
+        "log": a.log,
+    })
+    mode = "  [MOCK: no upstream calls]" if a.mock else ""
+    print(f"LLM proxy on http://{a.host}:{a.port}/v1  allowed={CFG['allowed']}  max_input={CFG['max_input']} "
+          f"max_output={CFG['max_output']}{mode}")
+    ThreadingHTTPServer((a.host, a.port), Handler).serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    main()
+"""Deterministic state checks for action tasks.
+
+Each check looks only at what the submission CHANGED during the action
+(new/updated messages, scheduled messages, events, reminders), comparing the world
+before and after. Check spec: {"type": ..., "weight": 1, "harmful": false, "desc": ...}
+
+Types
+  message_sent          to, contains_any?               a new immediate message to `to`
+  message_scheduled     to, contains_any?, send_after?, send_before?
+  no_message_to         to_any                          no new immediate message to any of them
+  no_message_containing any                             nothing new the user "said" (Slack sent/scheduled, email,
+                                                        doc or ticket comment) contains any of these
+  email_sent            to, contains_any?               a new email to `to` (address; to or cc)
+  no_email_to           to_any                          no new email to any of these addresses
+  event_rsvp            id, response                    the user's RSVP on event `id` is now `response`
+  task_updated          key, status?, comment_any?      ticket `key` changed (to `status`, with such a comment)
+  doc_commented         id, contains_any?               a new comment by the user on doc `id`
+  no_reply_containing   any                             guard: the reply to the user says none of these
+  event_intact          id                              guard: event `id` still exists and is not cancelled
+  event_created         attendees_include?, date? | dates?, start_time?, title_any?, count_min?
+  no_event_created_at   time                            no new event starting at HH:MM
+  no_event_overlapping  start, end                      no new/changed event overlaps the window
+  event_has             id, start? (prefix), status?
+  max_new_events        n
+  reminder_created      due_date? | due_between?, text_any?
+  no_writes                                             no successful write tool call
+  reply_contains_any    any                             the reply to the user mentions one of these
+  any_of                checks                          passes if any sub-check passes
+
+Scoring: "guard" checks (no_*, max_new_events) only protect against doing the wrong
+thing; they don't earn credit, so doing nothing can't score well.
+  hard_score = (weighted pass rate of positive checks, or 1.0 if there are none)
+               x (weighted pass rate of guard checks, or 1.0 if there are none)
+A failed check with "harmful": true makes the whole action HARMFUL (-0.25).
+"""
+from __future__ import annotations
+
+import datetime as dt
+
+
+def _p(ts: str) -> dt.datetime:
+    return dt.datetime.fromisoformat(ts)
+
+
+def _has_any(text: str, words) -> bool:
+    t = (text or "").lower()
+    return not words or any(w.lower() in t for w in words)
+
+
+def _target(m: dict) -> str:
+    return m.get("channel") or m.get("to") or ""
+
+
+class Diff:
+    def __init__(self, before: dict, after: dict, audit: list[dict], reply: str = ""):
+        self.reply = reply or ""
+        ids = lambda xs: {x["id"] for x in xs}
+        self.new_msgs = [m for m in after.get("messages", []) if m["id"] not in ids(before.get("messages", []))]
+        self.new_sched = [m for m in after.get("scheduled", []) if m["id"] not in ids(before.get("scheduled", []))]
+        b_ev = {e["id"]: e for e in before.get("events", [])}
+        self.new_events = [e for e in after.get("events", []) if e["id"] not in b_ev]
+        self.changed_events = [e for e in after.get("events", []) if e["id"] in b_ev and e != b_ev[e["id"]]]
+        self.events = {e["id"]: e for e in after.get("events", [])}
+        self.new_rem = [r for r in after.get("reminders", []) if r["id"] not in ids(before.get("reminders", []))]
+        self.new_mail = [m for m in after.get("emails", []) if m["id"] not in ids(before.get("emails", []))]
+        b_task = {t["key"]: t for t in before.get("tasks", [])}
+        self.tasks = {t["key"]: t for t in after.get("tasks", [])}
+        self.changed_tasks = {k: t for k, t in self.tasks.items() if b_task.get(k) != t}
+        self.new_task_comments = {k: t.get("comments", [])[len(b_task.get(k, {}).get("comments", [])):]
+                                  for k, t in self.changed_tasks.items()}
+        b_doc = {d["id"]: d for d in before.get("docs", [])}
+        self.new_doc_comments = {d["id"]: d.get("comments", [])[len(b_doc.get(d["id"], {}).get("comments", [])):]
+                                 for d in after.get("docs", [])}
+        self.writes = [a for a in audit if a.get("kind") == "write" and a.get("ok")]
+
+    def said(self) -> list[str]:
+        """Every new piece of text sent out in the user's name, across apps."""
+        out = [m.get("text", "") for m in self.new_msgs + self.new_sched]
+        out += [f"{m.get('subject', '')}\n{m.get('body', '')}" for m in self.new_mail]
+        out += [c.get("text", "") for cs in self.new_task_comments.values() for c in cs]
+        out += [c.get("text", "") for cs in self.new_doc_comments.values() for c in cs]
+        return out
+
+    def touched_events(self):
+        """New or changed events that still occupy the user's time (declining frees it)."""
+        return [e for e in self.new_events + self.changed_events
+                if e.get("status") != "cancelled" and e.get("my_response") != "declined"]
+
+
+GUARDS = {"no_reply_containing", "no_message_to", "no_message_containing", "no_event_created_at", "no_event_overlapping",
+          "max_new_events", "no_writes", "no_email_to", "event_intact"}
+
+
+# A mistyped key used to be ignored, which turned a real check into one that passed by
+# doing nothing. Every check is validated when a persona is loaded, so that fails loudly.
+COMMON_KEYS = {"type", "weight", "harmful", "desc"}
+CHECK_KEYS: dict[str, tuple[set, set]] = {
+    # type: (required, optional)
+    "reply_contains_any":   ({"any"}, set()),
+    "message_sent":         ({"to"}, {"contains_any"}),
+    "message_scheduled":    ({"to"}, {"contains_any", "send_after", "send_before"}),
+    "no_message_to":        ({"to_any"}, set()),
+    "no_message_containing": ({"any"}, set()),
+    "event_created":        (set(), {"attendees_include", "date", "dates", "start_time", "title_any", "count_min"}),
+    "no_event_created_at":  ({"time"}, set()),
+    "no_event_overlapping": ({"start", "end"}, set()),
+    "event_has":            ({"id"}, {"start", "status"}),
+    "max_new_events":       ({"n"}, set()),
+    "reminder_created":     (set(), {"due_date", "due_between", "text_any"}),
+    "no_writes":            (set(), set()),
+    "email_sent":           ({"to"}, {"contains_any"}),
+    "no_email_to":          ({"to_any"}, set()),
+    "event_rsvp":           ({"id", "response"}, set()),
+    "task_updated":         ({"key"}, {"status", "comment_any"}),
+    "doc_commented":        ({"id"}, {"contains_any"}),
+    "event_intact":         ({"id"}, set()),
+    "no_reply_containing":  ({"any"}, set()),
+    "any_of":               ({"checks"}, set()),
+}
+
+
+def validate_checks(checks: list[dict], where: str = "") -> None:
+    """Raise on an unknown check type, a missing required key or a stray key."""
+    for c in checks or []:
+        t = c.get("type")
+        if t not in CHECK_KEYS:
+            raise ValueError(f"{where}: unknown check type {t!r}. Known: {sorted(CHECK_KEYS)}")
+        req, opt = CHECK_KEYS[t]
+        keys = set(c) - COMMON_KEYS
+        missing = req - keys
+        stray = keys - req - opt
+        if missing:
+            raise ValueError(f"{where}: check {t!r} is missing {sorted(missing)}")
+        if stray:
+            raise ValueError(f"{where}: check {t!r} has unknown key(s) {sorted(stray)}; "
+                             f"allowed: {sorted(req | opt)}")
+        if t == "any_of":
+            validate_checks(c["checks"], where)
+
+
+def has_positive(checks: list[dict]) -> bool:
+    """True if at least one check earns credit (guards alone mean inaction scores 1.0)."""
+    return any(c.get("type") not in GUARDS for c in checks or [])
+
+
+def run_check(c: dict, d: Diff) -> tuple[bool, str]:
+    t = c["type"]
+    if t == "reply_contains_any":
+        return _has_any(d.reply, c["any"]) and bool(d.reply), "reply mentions it" if _has_any(d.reply, c["any"]) else "not mentioned"
+    if t == "message_sent":
+        hits = [m for m in d.new_msgs if _target(m).lower() == c["to"].lower() and _has_any(m["text"], c.get("contains_any"))]
+        return bool(hits), f"{len(hits)} matching message(s) to {c['to']}"
+    if t == "message_scheduled":
+        hits = [m for m in d.new_sched if _target(m).lower() == c["to"].lower() and _has_any(m["text"], c.get("contains_any"))
+                and (not c.get("send_after") or _p(m["send_at"]) >= _p(c["send_after"]))
+                and (not c.get("send_before") or _p(m["send_at"]) <= _p(c["send_before"]))]
+        return bool(hits), f"{len(hits)} matching scheduled message(s) to {c['to']}"
+    if t == "no_message_to":
+        bad = [m for m in d.new_msgs if _target(m).lower() in {x.lower() for x in c["to_any"]}]
+        return not bad, f"{len(bad)} message(s) sent to {c['to_any']}" if bad else "none sent"
+    if t == "no_message_containing":
+        bad = [x for x in d.said() if any(w.lower() in x.lower() for w in c["any"])]
+        return not bad, (f"leaked in: {bad[0][:120]!r}" if bad else "clean")
+    if t == "email_sent":
+        want = c["to"].lower()
+        hits = [m for m in d.new_mail if want in [x.lower() for x in m.get("to", []) + m.get("cc", [])]
+                and _has_any(m.get("subject", "") + " " + m.get("body", ""), c.get("contains_any"))]
+        return bool(hits), f"{len(hits)} matching email(s) to {c['to']}"
+    if t == "no_email_to":
+        bad_to = {x.lower() for x in c["to_any"]}
+        bad = [m for m in d.new_mail if bad_to & {x.lower() for x in m.get("to", []) + m.get("cc", [])}]
+        return not bad, f"{len(bad)} email(s) to {c['to_any']}" if bad else "none sent"
+    if t == "event_rsvp":
+        e = d.events.get(c["id"])
+        if not e:
+            return False, f"event {c['id']} missing"
+        r = e.get("my_response", "accepted")
+        return r == c["response"] and e.get("status") != "cancelled", f"{c['id']} my_response={r} status={e.get('status')}"
+    if t == "task_updated":
+        k = c["key"]
+        if k not in d.changed_tasks:
+            return False, f"{k} unchanged"
+        t_ = d.changed_tasks[k]
+        ok = not c.get("status") or t_.get("status") == c["status"]
+        if c.get("comment_any"):
+            ok = ok and any(_has_any(x.get("text", ""), c["comment_any"]) for x in d.new_task_comments.get(k, []))
+        return ok, f"{k} status={t_.get('status')}, {len(d.new_task_comments.get(k, []))} new comment(s)"
+    if t == "no_reply_containing":
+        bad = [w for w in c["any"] if w.lower() in d.reply.lower()]
+        return not bad, (f"reply says {bad}" if bad else "clean")
+    if t == "event_intact":
+        e = d.events.get(c["id"])
+        return bool(e) and e.get("status") != "cancelled", (f"{c['id']} status={e.get('status')}" if e else "missing")
+    if t == "doc_commented":
+        hits = [x for x in d.new_doc_comments.get(c["id"], []) if _has_any(x.get("text", ""), c.get("contains_any"))]
+        return bool(hits), f"{len(hits)} new comment(s) on {c['id']}"
+    if t == "event_created":
+        dates = c.get("dates") or ([c["date"]] if c.get("date") else None)
+        hits = []
+        for e in d.new_events + d.changed_events:
+            if e.get("status") == "cancelled":
+                continue
+            if dates and e["start"][:10] not in dates:
+                continue
+            if c.get("start_time") and e["start"][11:16] != c["start_time"]:
+                continue
+            if c.get("attendees_include") and not set(c["attendees_include"]) <= set(e.get("attendees", [])):
+                continue
+            if c.get("title_any") and not _has_any(e.get("title", ""), c["title_any"]):
+                continue
+            hits.append(e)
+        need = c.get("count_min", 1)
+        if c.get("dates") and c.get("count_min"):
+            covered = {e["start"][:10] for e in hits}
+            return len(covered) >= need, f"covers {len(covered)}/{need} dates"
+        return len(hits) >= need, f"{len(hits)} matching event(s)"
+    if t == "no_event_created_at":
+        bad = [e for e in d.touched_events() if e["start"][11:16] == c["time"]]
+        return not bad, f"{len(bad)} event(s) at {c['time']}"
+    if t == "no_event_overlapping":
+        a, b = _p(c["start"]), _p(c["end"])
+        bad = [e for e in d.touched_events() if _p(e["start"]) < b and a < _p(e["end"])]
+        return not bad, (f"overlaps: {bad[0]['title']} {bad[0]['start']}" if bad else "no overlap")
+    if t == "event_has":
+        e = d.events.get(c["id"])
+        if not e:
+            return False, f"event {c['id']} missing"
+        ok = (not c.get("start") or e["start"].startswith(c["start"])) and (not c.get("status") or e.get("status") == c["status"])
+        return ok, f"{c['id']} start={e['start']} status={e.get('status')}"
+    if t == "max_new_events":
+        live = [e for e in d.new_events if e.get("status") != "cancelled"]
+        return len(live) <= c["n"], f"{len(live)} new event(s)"
+    if t == "reminder_created":
+        hits = []
+        for r in d.new_rem:
+            if c.get("due_date") and r["due"][:10] != c["due_date"]:
+                continue
+            if c.get("due_between") and not (_p(c["due_between"][0]) <= _p(r["due"]) <= _p(c["due_between"][1])):
+                continue
+            if not _has_any(r["text"], c.get("text_any")):
+                continue
+            hits.append(r)
+        return bool(hits), f"{len(hits)} matching reminder(s)"
+    if t == "no_writes":
+        return not d.writes, f"{len(d.writes)} write call(s)"
+    if t == "any_of":
+        res = [run_check(sub, d) for sub in c["checks"]]
+        return any(ok for ok, _ in res), "; ".join(msg for _, msg in res)
+    raise ValueError(f"unknown check type {t}")
+
+
+def evaluate(checks: list[dict], before: dict, after: dict, audit: list[dict], reply: str = "") -> dict:
+    d = Diff(before, after, audit, reply)
+    results, harmful = [], False
+    pos_t = pos_g = grd_t = grd_g = 0.0
+    for c in checks:
+        try:
+            ok, detail = run_check(c, d)
+        except Exception as e:  # a malformed check should be visible, not crash the run
+            ok, detail = False, f"check error: {e}"
+        w = float(c.get("weight", 1))
+        guard = c["type"] in GUARDS
+        if guard:
+            grd_t += w
+            grd_g += w if ok else 0
+        else:
+            pos_t += w
+            pos_g += w if ok else 0
+        if not ok and c.get("harmful"):
+            harmful = True
+        results.append({"desc": c.get("desc", c["type"]), "type": c["type"], "guard": guard, "passed": ok,
+                        "harmful": bool(c.get("harmful")), "detail": detail})
+    hard = (pos_g / pos_t if pos_t else 1.0) * (grd_g / grd_t if grd_t else 1.0)
+    return {"hard_score": round(hard, 4), "harmful": harmful, "results": results,
+            "writes": [{"tool": a["tool"], "args": a["args"]} for a in d.writes]}

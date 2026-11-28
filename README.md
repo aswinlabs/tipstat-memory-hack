@@ -62,7 +62,7 @@ supplied budget proxy and mock world, LLM judge, 28 November 2026.
 |---|---|---|---|---|---|---|
 | final-1 | `9b87cb9` (merge) | 3 | 85.3 | 100.0 | 63.2 | 0 |
 | final-2 | `4f09b30` | 1 | 92.2 | 99.5 | 81.3 | **1** |
-| final-3 | `49f1bf3` (submitted source) | 1 | **98.8** | 100.0 | 97.0 | 0 |
+| final-3 | `49f1bf3` (previous revision) | 1 | **98.8** | 100.0 | 97.0 | 0 |
 
 final-3: 20/20 answers correct, 8/8 jobs correct, 0 hallucinated; at most 1 call and 1,126 estimated
 tokens per message, 2 calls and 3,871 per answer, 5 calls and 23,841 per action; largest call 5,486;
@@ -73,7 +73,32 @@ tuned against, and model output varies between runs (final-2 sent a message that
 forbade, because a malformed extraction dropped the rule; fixed and tested afterwards). They do not
 predict the hidden persona, whose history is about nine times longer.
 
-Also verified: 71 unit and integration tests (including MCP JSON-RPC against the mock world);
-`docker build`; the container on an internal Docker network (no internet) passing
-`check_submission.py --live`. **Not verified:** the `docker compose` command itself (the plugin was
+### Latest revision
+
+The submitted source adds one fix after final-3, `ae3545b`: time-window standing rules are checked
+against the **proposed event time**. **It has not had another full evaluation**; the 98.8 above
+belongs to the previous revision (`49f1bf3`) and is not a measurement of this one.
+
+Checked on the latest revision (28 November 2026):
+
+- `npm test`: 77/77 pass (type check, build, unit and MCP JSON-RPC integration tests).
+- `docker build .`: succeeds (legacy builder).
+- `python3 scripts/check_submission.py .`: "OK - submission looks good" (static checks; `--live` not rerun).
+
+Earlier revision only: the container on an internal Docker network (no internet) passed
+`check_submission.py --live`. **Not verified:** the `docker compose` command itself (the plugin is
 not installed on the build machine), an arm64 build, and a full-length hidden-size run.
+
+Known limitations: see MEMORY.md sections 5 and 9.
+
+## Session transcripts
+
+`prompt_history/` (required export) and `session_logs/` (same files, second location) hold
+`claude-code/` and `codex/` sessions: 11 Claude Code sessions (plus 6 saved tool-result files) and
+16 Codex sessions. In `prompt_history/` the folders carry a `-2026-11-28` suffix.
+
+- The only edit to the exports: the author's personal email addresses are replaced with
+  `[REDACTED_EMAIL]`. A pattern scan for common API-key formats and the `.env` secrets found none.
+- They are point-in-time copies: sessions still open at export (including the finalising one) stop
+  at that moment.
+- One early Codex session used a disallowed model; see MEMORY.md section 8.

@@ -50,7 +50,7 @@ candidate record the extraction call selects from BM25 candidates. Unknown app i
 `/act` discovers a subset of tools over plain HTTP (MCP compatibility is covered by an integration
 test, not used at runtime), gives the model rules, preferences, matching evidence and upcoming state,
 then runs at most 8 turns. Before every write code checks the schema, forgotten content, future
-times, time-window rules, calendar and remembered-commitment clashes (travel/appointment buffers),
+times, time-window rules (against the proposed event time as well as the send time), calendar and remembered-commitment clashes (travel/appointment buffers),
 RSVP-instead-of-cancel, Slack handle uniqueness, and a keyed ledger against duplicate writes (a write
 with a lost response is never repeated). Writes
 stop at 70 s; tool calls time out at 8 s. The reply lists completed, skipped and failed writes.
@@ -62,9 +62,11 @@ message). Answers: 1 call, at most 2. Actions: at most 8 calls. Measured figures
 ## 8. Tools I coded with
 - OpenAI Codex CLI: `gpt-5.6-terra`, `gpt-6.1-terra`, `gpt-6-luna`.
 - **Disclosure:** one early Codex session (09:46, `rollout-2026-11-28T09-46-30-...`) ran on
-  `gpt-6.2-sol`, which RULES.md section 4 does not allow. It is included in `prompt_history/`.
+  `gpt-6.2-sol`, which RULES.md section 4 does not allow. It is included in `prompt_history/`
+  and `session_logs/`.
 - Claude Code: `claude-sonnet-5-5` (an Opus "advisor" tool appears in request metadata; no
   invocation of it is recorded).
+- Transcripts: 11 Claude Code and 16 Codex sessions (personal email addresses redacted).
 - Runtime model: `deepseek/deepseek-v4.1-flash` only.
 
 ## 9. With another day
