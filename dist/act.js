@@ -308,7 +308,7 @@ ${memory}` }];
       const recipients = JSON.stringify([args.to, args.cc, args.attendees]).toLowerCase();
       if (action === "message" && targets.length && typeof args.to !== "undefined" && !recipients.includes("#") && !targets.some((target) => recipients.includes(target.split(/\s+/u)[0]))) continue;
       const from = text(fields.window.from), to = text(fields.window.to);
-      if (from && to && inWindow(at, from, to)) return "blocked by a standing rule";
+      if (from && to && inWindow(at, from, to)) return `blocked by a standing rule (${String(state.fields.text ?? record.subject)}); schedule it for an allowed time or set a reminder`;
     }
     return void 0;
   }

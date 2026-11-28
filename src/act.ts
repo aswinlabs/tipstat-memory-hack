@@ -189,7 +189,7 @@ export class Actioner {
       const targets = Array.isArray(fields.targets) ? fields.targets.map(target => String(target).toLowerCase().replace(/^@/u, "")).filter(Boolean) : [];
       const recipients = JSON.stringify([args.to, args.cc, args.attendees] ).toLowerCase();
       if (action === "message" && targets.length && typeof args.to !== "undefined" && !recipients.includes("#") && !targets.some(target => recipients.includes(target.split(/\s+/u)[0]))) continue;
-      const from = text(fields.window.from), to = text(fields.window.to); if (from && to && inWindow(at, from, to)) return "blocked by a standing rule";
+      const from = text(fields.window.from), to = text(fields.window.to); if (from && to && inWindow(at, from, to)) return `blocked by a standing rule (${String((state.fields as { text?: unknown }).text ?? record.subject)}); schedule it for an allowed time or set a reminder`;
     }
     return undefined;
   }
