@@ -1,0 +1,3 @@
+services:
+  memory:
+    command: ["node", "dist/server.js"]
