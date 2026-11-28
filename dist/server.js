@@ -1370,7 +1370,8 @@ ${memory2}` }];
   }
   ruleViolation(name, args, now) {
     const action = name.startsWith("slack_") || name.startsWith("email_") || name === "docs_comment" ? "message" : name.startsWith("calendar_") ? "schedule" : "any";
-    const at = name === "slack_schedule_message" ? text2(args.send_at) ?? now : now;
+    const timeKey = name === "slack_schedule_message" ? "send_at" : name === "calendar_create_event" || name === "calendar_update_event" ? "start" : void 0;
+    const at = (timeKey && text2(args[timeKey]) || now).replace(/^(\d{4}-\d\d-\d\d)$/u, "$1T00:00").replace(/^(\d{4}-\d\d-\d\d)[ t]/u, "$1T");
     for (const record of this.store.visibleRecords()) {
       if (record.type !== "rule") continue;
       const state = fold(record, now), fields = state.fields;

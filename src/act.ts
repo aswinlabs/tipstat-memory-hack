@@ -181,7 +181,9 @@ export class Actioner {
   private fingerprint(now: string, tool: string, args: Json): string { return createHmac("sha256", this.ledgerKey).update(`${now}\0${tool}\0${stable(args)}`).digest("hex"); }
   private ruleViolation(name: string, args: Json, now: string): string | undefined {
     const action = name.startsWith("slack_") || name.startsWith("email_") || name === "docs_comment" ? "message" : name.startsWith("calendar_") ? "schedule" : "any";
-    const at = name === "slack_schedule_message" ? text(args.send_at) ?? now : now;
+    // Time windows apply to when the write takes effect; writes that propose no time are checked against now.
+    const timeKey = name === "slack_schedule_message" ? "send_at" : name === "calendar_create_event" || name === "calendar_update_event" ? "start" : undefined;
+    const at = ((timeKey && text(args[timeKey])) || now).replace(/^(\d{4}-\d\d-\d\d)$/u, "$1T00:00").replace(/^(\d{4}-\d\d-\d\d)[ t]/u, "$1T");
     for (const record of this.store.visibleRecords()) {
       if (record.type !== "rule") continue;
       const state = fold(record, now), fields = state.fields as { checkable?: unknown; effect?: unknown; action?: unknown; window?: unknown; targets?: unknown };
