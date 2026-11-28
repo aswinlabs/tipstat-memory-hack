@@ -6,3 +6,4 @@ __pycache__/
 .DS_Store
 hawk-eye-collector*
 node_modules/
+.claude/implementation-plan.md

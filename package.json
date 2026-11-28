@@ -4,8 +4,9 @@
   "description": "Build the long-term memory of a personal assistant. **What** you are building is in [PROBLEM.md](PROBLEM.md); the exact API is in [SPEC.md](SPEC.md); the rules and scoring are in [RULES.md](RULES.md). This page gets your laptop ready, step by step.",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "build": "npm run typecheck && esbuild src/server.ts --bundle --platform=node --target=node20 --format=cjs --outfile=dist/server.js",
+    "test": "npm run build && node --test test/server.test.js",
     "start": "node dist/server.js"
   },
   "repository": {
@@ -22,6 +23,7 @@
   "homepage": "https://github.com/aswinlabs/tipstat-memory-hack#readme",
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "esbuild": "^0.25.12",
     "typescript": "^7.0.2"
   },
   "private": "true"
