@@ -5,7 +5,7 @@
   "main": "index.js",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "npm run typecheck && esbuild src/server.ts --bundle --platform=node --target=node20 --format=cjs --outfile=dist/server.js && esbuild src/store.ts --bundle --platform=node --target=node20 --format=cjs --outfile=dist/store.js",
+    "build": "npm run typecheck && esbuild src/server.ts --bundle --platform=node --target=node20 --format=cjs --outfile=dist/server.js && esbuild src/store.ts --bundle --platform=node --target=node20 --format=cjs --outfile=dist/store.js && esbuild src/privacy.ts --bundle --platform=node --target=node20 --format=cjs --outfile=dist/privacy.js && esbuild src/llm.ts --bundle --platform=node --target=node20 --format=cjs --outfile=dist/llm.js && esbuild src/ingest.ts --bundle --platform=node --target=node20 --format=cjs --outfile=dist/ingest.js && esbuild src/answer.ts --bundle --platform=node --target=node20 --format=cjs --outfile=dist/answer.js",
     "test": "npm run build && node --test test/*.test.js",
     "start": "node dist/server.js"
   },

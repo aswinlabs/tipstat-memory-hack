@@ -16,8 +16,21 @@ export interface Fields {
 }
 export type RecordType = keyof Fields;
 export interface Version<T extends RecordType = RecordType> { id: string; change: Change; fields: Partial<Fields[T]>; observedAt: string; effectiveFrom?: string; effectiveTo?: string; certainty: Certainty; sources: Source[]; supersedes?: string[]; }
-export interface MemoryRecord<T extends RecordType = RecordType> { id: string; type: T; key: string; subject: string; aliases: string[]; appIds: string[]; stub: boolean; importance: "high" | "normal" | "low"; confidential: boolean; dependsOn: string[]; needsReview?: boolean; versions: Version<T>[]; }
+export interface MemoryRecord<T extends RecordType = RecordType> { id: string; type: T; key: string; subject: string; aliases: string[]; appIds: string[]; stub: boolean; importance: "high" | "normal" | "low"; confidential: boolean; dependsOn: string[]; needsReview?: boolean; withheld?: string[]; versions: Version<T>[]; }
 export interface CurrentState { recordId: string; status: "active" | "cancelled" | "done" | "unknown"; fields: Record<string, unknown>; history: Version[]; pending: Version[]; sources: Source[]; }
 export interface ResolvedChange<T extends RecordType = RecordType> { recordId: string; type: T; key: string; subject: string; subjectIsFallback?: boolean; aliases?: string[]; appIds?: string[]; stub?: boolean; importance?: "high" | "normal" | "low"; confidential?: boolean; dependsOn?: string[]; version: Version<T>; }
 export interface SearchFilters { at?: string; types?: RecordType[]; includeStubs?: boolean; limit?: number; }
-export interface SearchHit { type: "raw" | "record"; id: string; score: number; text: string; }
+export interface SearchHit { type: "raw" | "record"; id: string; score: number; text: string; sources: Source[]; }
+export interface Tombstone { id: string; createdAt: string; fingerprints: string[]; fingerprintGroups: string[][]; messageIds: string[]; threadIds: string[]; appIds: string[]; }
+// Produced by the existing extraction call in Step 4. It is deliberately
+// transient: privacy validates it against the original direct-user span before
+// it can affect storage.
+export interface ForgetIntentProposal {
+  intent: "forget" | "unclear";
+  segmentIndex: number;
+  evidence: string;
+  targetPhrase: string;
+  candidateIds: string[];
+  uniqueTerms: string[];
+}
+export interface Evidence { message_id: string; text: string; }

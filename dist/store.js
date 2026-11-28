@@ -21,7 +21,10 @@ var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: tru
 var store_exports = {};
 __export(store_exports, {
   MemoryStore: () => MemoryStore,
-  fold: () => fold
+  clauses: () => clauses,
+  decoded: () => decoded,
+  fold: () => fold,
+  terms: () => terms
 });
 module.exports = __toCommonJS(store_exports);
 var PREFIX = { calendar: "calendar", task: "task", reminder: "reminder", person: "person", slack: "slack", email: "email", doc: "doc" };
@@ -34,7 +37,9 @@ var ms = (value) => {
   return time;
 };
 var normalized = (value) => value.normalize("NFKC").trim().toLocaleLowerCase();
-var terms = (value) => normalized(value).match(/[\p{L}\p{M}\p{N}_]+/gu) ?? [];
+var stem = (word) => new RegExp("^\\p{L}{3,}[^s\\P{L}]s$", "u").test(word) ? word.slice(0, -1) : word;
+var terms = (value) => (normalized(value).match(/[\p{L}\p{M}\p{N}_]+/gu) ?? []).map(stem);
+var clauses = (value) => value.split(/(?<=[.;!?])\s+|(?<=;)\s*|\n+/u).filter((part) => part.trim());
 var namespaced = (app, id) => `${PREFIX[app] ?? app}:${id}`;
 var unique = (values) => [...new Set(values.filter(Boolean))];
 var origin = (value) => ["user_direct", "user_to_others", "third_party", "pasted", "app", "assistant"].includes(value);
@@ -85,6 +90,8 @@ function fold(record, at) {
       else fields[field] = clone(value);
     }
   }
+  for (const field of record.withheld ?? []) delete fields[field];
+  if (record.withheld?.includes("__status")) status = "unknown";
   return { recordId: record.id, status, fields, history, pending, sources: [...sources.values()] };
 }
 var MemoryStore = class {
@@ -92,16 +99,26 @@ var MemoryStore = class {
     this.raws = /* @__PURE__ */ new Map();
     this.records = /* @__PURE__ */ new Map();
     this.index = { docs: /* @__PURE__ */ new Map(), df: /* @__PURE__ */ new Map(), averageLength: 0 };
+    this.tombstones = /* @__PURE__ */ new Map();
+    this.held = /* @__PURE__ */ new Set();
   }
   reset() {
     this.raws.clear();
     this.records.clear();
+    this.tombstones.clear();
+    this.held.clear();
     this.index = { docs: /* @__PURE__ */ new Map(), df: /* @__PURE__ */ new Map(), averageLength: 0 };
     this.indexedAt = void 0;
     this.latest = void 0;
   }
   now() {
     return this.latest;
+  }
+  advanceTime(at) {
+    const latest = maxTime(this.latest, at);
+    if (!latest || latest === this.latest) return;
+    this.latest = latest;
+    this.indexedAt = void 0;
   }
   addRaw(raw) {
     this.commit(/* @__PURE__ */ new Map([[raw.id, raw]]), [], raw.ts);
@@ -117,8 +134,47 @@ var MemoryStore = class {
     const raw = this.raws.get(id);
     return raw && clone(raw);
   }
-  ingestAppEvent(messageId, ts, op, data, source = "inbound") {
-    const raw = rawFromEvent(messageId, ts, op, data, source), existing = this.raws.get(raw.id);
+  rawMessages() {
+    return [...this.raws.values()].map(clone);
+  }
+  memoryRecords() {
+    return [...this.records.values()].map(clone);
+  }
+  tombstoneEntries() {
+    return [...this.tombstones.values()].map(clone);
+  }
+  addTombstone(tombstone) {
+    this.tombstones.set(tombstone.id, clone(tombstone));
+  }
+  setContentGuard(guard) {
+    this.contentGuard = guard;
+  }
+  hold(ids) {
+    for (const id of ids) this.held.add(id);
+    this.indexedAt = void 0;
+  }
+  heldIds() {
+    return [...this.held];
+  }
+  replacePrivacyState(raws, records, at) {
+    const nextRaws = new Map(raws.map((raw) => [raw.id, clone(raw)])), nextRecords = new Map(records.map((record) => [record.id, clone(record)]));
+    for (const raw of nextRaws.values()) validateRaw(raw);
+    for (const record of nextRecords.values()) for (const version of record.versions) validateVersion(record.type, version);
+    const latest = maxTime(this.latest, at);
+    const indexTime = latest === void 0 ? void 0 : ms(latest);
+    this.raws = nextRaws;
+    this.records = nextRecords;
+    this.latest = latest;
+    this.index = this.buildIndex(nextRecords, nextRaws, indexTime);
+    this.indexedAt = indexTime;
+  }
+  ingestAppEvent(messageId, ts, op, data, source = "inbound", screen) {
+    const unscreened = rawFromEvent(messageId, ts, op, data, source), raw = screen ? screen(unscreened) : unscreened;
+    if (!raw) {
+      this.advanceTime(ts);
+      return;
+    }
+    const existing = this.raws.get(raw.id);
     if (existing) {
       if (JSON.stringify(existing) === JSON.stringify(raw)) return;
       throw new Error(`conflicting duplicate message: ${messageId}`);
@@ -134,10 +190,11 @@ var MemoryStore = class {
     if (!at) return [];
     const time = ms(at);
     if (this.indexedAt !== time) this.reindex(time);
-    const wanted = terms(query), result = [], count2 = this.index.docs.size || 1;
+    const hidden = this.hiddenKeys(), wanted = terms(query), result = [], count2 = this.index.docs.size || 1;
     for (const document of this.index.docs.values()) {
+      if (hidden.has(`${document.type}\0${document.id}`)) continue;
       if (document.type === "record" && filters.types && (!document.recordType || !filters.types.includes(document.recordType))) continue;
-      if (document.type === "record" && !filters.includeStubs && this.records.get(document.id)?.stub) continue;
+      if (document.type === "record" && (!filters.includeStubs && this.records.get(document.id)?.stub || this.records.get(document.id)?.needsReview)) continue;
       let score = 0;
       for (const term of wanted) {
         const frequency = document.terms.get(term) ?? 0;
@@ -145,9 +202,36 @@ var MemoryStore = class {
         const df = this.index.df.get(term) ?? 0, idf = Math.log(1 + (count2 - df + 0.5) / (df + 0.5));
         score += idf * frequency * (K1 + 1) / (frequency + K1 * (1 - B + B * document.length / Math.max(1, this.index.averageLength)));
       }
-      if (score) result.push({ type: document.type, id: document.id, score, text: document.text });
+      if (score) result.push({ type: document.type, id: document.id, score, text: document.text, sources: clone(document.sources) });
     }
     return result.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id)).slice(0, filters.limit ?? 10);
+  }
+  /** Messages and records that may be shown, searched or sent to a model. */
+  visibleRaws() {
+    const hidden = this.hiddenKeys();
+    return [...this.raws.values()].filter((raw) => !hidden.has(`raw\0${raw.id}`)).map(clone);
+  }
+  visibleRecords() {
+    const hidden = this.hiddenKeys();
+    return [...this.records.values()].filter((record) => !hidden.has(`record\0${record.id}`) && !record.needsReview).map(clone);
+  }
+  /** A hold reaches records citing a held message, their dependents, and the events of those app objects. */
+  hiddenKeys() {
+    const hidden = /* @__PURE__ */ new Set();
+    if (!this.held.size) return hidden;
+    const records = /* @__PURE__ */ new Set();
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const record of this.records.values()) if (!records.has(record.id) && (this.held.has(record.id) || record.dependsOn.some((id) => records.has(id) || this.held.has(id)) || record.versions.some((v) => v.sources.some((s) => this.held.has(s.messageId))))) {
+        records.add(record.id);
+        grew = true;
+      }
+    }
+    const appIds = new Set([...records].flatMap((id) => this.records.get(id).appIds));
+    for (const id of records) hidden.add(`record\0${id}`);
+    for (const raw of this.raws.values()) if (this.held.has(raw.id) || raw.appIds.some((id) => appIds.has(id))) hidden.add(`raw\0${raw.id}`);
+    return hidden;
   }
   commit(rawAdds, changes, at) {
     const nextRaws = new Map(this.raws), nextRecords = new Map(this.records);
@@ -160,6 +244,10 @@ var MemoryStore = class {
     for (const change of changes) {
       validateChange(change);
       const old = nextRecords.get(change.recordId);
+      if (change.version.sources.some((source) => this.held.has(source.messageId))) throw new Error("held content cannot authorize a write");
+      if (change.version.sources.some((source) => [...this.tombstones.values()].some((tombstone) => tombstone.messageIds.includes(source.messageId)))) throw new Error("forgotten source cannot authorize a write");
+      if (this.contentGuard?.([change.key, change.subject, ...change.aliases ?? [], ...Object.values(change.version.fields).flatMap((value) => Array.isArray(value) ? value : typeof value === "string" ? [value] : [])].join(" "))) throw new Error("forgotten content cannot authorize a write");
+      if ((change.type === "rule" || change.type === "preference") && !hasVerifiedDirectSource(change.version.sources, nextRaws)) throw new Error("rules and preferences require a verified direct-user source");
       if (old && (old.type !== change.type || old.key !== change.key)) throw new Error("record identity cannot change");
       const duplicate = old?.versions.find((version) => version.id === change.version.id);
       if (duplicate) {
@@ -169,7 +257,7 @@ var MemoryStore = class {
       const targets = new Set(change.version.supersedes ?? []);
       if (targets.size && change.version.change !== "correct") throw new Error("only corrections supersede versions");
       if (targets.size && [...targets].some((id) => !old?.versions.some((version) => version.id === id))) throw new Error("unknown correction target");
-      nextRecords.set(change.recordId, { id: change.recordId, type: change.type, key: change.key, subject: old && change.subjectIsFallback ? old.subject : change.subject, aliases: unique([...old?.aliases ?? [], ...change.aliases ?? []]), appIds: unique([...old?.appIds ?? [], ...change.appIds ?? []]), stub: old ? old.stub && (change.stub ?? false) : change.stub ?? false, importance: change.importance ?? old?.importance ?? "normal", confidential: change.confidential ?? old?.confidential ?? false, dependsOn: unique([...old?.dependsOn ?? [], ...change.dependsOn ?? []]), needsReview: old?.needsReview, versions: [...old?.versions ?? [], clone(change.version)] });
+      nextRecords.set(change.recordId, { id: change.recordId, type: change.type, key: change.key, subject: old && change.subjectIsFallback ? old.subject : change.subject, aliases: unique([...old?.aliases ?? [], ...change.aliases ?? []]), appIds: unique([...old?.appIds ?? [], ...change.appIds ?? []]), stub: old ? old.stub && (change.stub ?? false) : change.stub ?? false, importance: change.importance ?? old?.importance ?? "normal", confidential: change.confidential ?? old?.confidential ?? false, dependsOn: unique([...old?.dependsOn ?? [], ...change.dependsOn ?? []]), needsReview: old?.needsReview, withheld: (old?.withheld ?? []).filter((field) => field !== "__status" || change.version.change !== "cancel" && change.version.change !== "complete").filter((field) => !Object.prototype.hasOwnProperty.call(change.version.fields, field)), versions: [...old?.versions ?? [], clone(change.version)] });
     }
     const latest = maxTime(this.latest, at, ...[...rawAdds.values()].map((raw) => raw.ts), ...changes.map((change) => change.version.observedAt));
     const indexTime = latest === void 0 ? void 0 : ms(latest);
@@ -185,14 +273,14 @@ var MemoryStore = class {
     this.indexedAt = at;
   }
   buildIndex(records, raws, at) {
-    const docs = /* @__PURE__ */ new Map(), add = (key, type, id, text2, recordType) => {
+    const docs = /* @__PURE__ */ new Map(), add = (key, type, id, text2, sources, recordType) => {
       const counts = count(text2);
-      docs.set(key, { type, id, text: text2, terms: counts, length: [...counts.values()].reduce((sum, value) => sum + value, 0), recordType });
+      docs.set(key, { type, id, text: text2, terms: counts, length: [...counts.values()].reduce((sum, value) => sum + value, 0), sources: clone(sources), recordType });
     };
-    for (const raw of raws.values()) add(`raw\0${raw.id}`, "raw", raw.id, raw.segments.map((segment) => segment.text).join("\n"));
+    for (const raw of raws.values()) add(`raw\0${raw.id}`, "raw", raw.id, raw.segments.map((segment) => segment.text).join("\n"), raw.segments.map((segment) => ({ messageId: raw.id, speaker: segment.speaker, origin: segment.origin, excerpt: segment.text })));
     if (at !== void 0) for (const record of records.values()) {
       const state = fold(record, new Date(at));
-      add(`record\0${record.id}`, "record", record.id, [record.key, record.subject, ...record.aliases, ...Object.values(state.fields).flatMap((value) => Array.isArray(value) ? value : typeof value === "string" ? [value] : [])].join(" "), record.type);
+      add(`record\0${record.id}`, "record", record.id, [record.key, record.subject, ...record.aliases, ...Object.values(state.fields).flatMap((value) => Array.isArray(value) ? value : typeof value === "string" ? [value] : [])].join(" "), state.sources, record.type);
     }
     const df = /* @__PURE__ */ new Map();
     let length = 0;
@@ -211,6 +299,9 @@ function validateRaw(raw) {
 function validateChange(change) {
   if (!change.recordId || !change.key || !change.subject || !["event", "task", "preference", "rule", "person", "fact"].includes(change.type)) throw new Error("invalid resolved change");
   validateVersion(change.type, change.version);
+}
+function hasVerifiedDirectSource(sources, raws) {
+  return sources.some((source) => raws.get(source.messageId)?.segments.some((segment) => segment.origin === "user_direct" && segment.speaker === source.speaker && segment.text.includes(source.excerpt)));
 }
 function count(text2) {
   const counts = /* @__PURE__ */ new Map();
@@ -271,7 +362,7 @@ function decoded(value) {
   if (typeof value === "number" || typeof value === "boolean") return String(value);
   if (value === null) return "null";
   if (Array.isArray(value)) return value.map(decoded).join(" ");
-  return value && typeof value === "object" ? Object.values(value).map(decoded).join(" ") : "";
+  return value && typeof value === "object" ? Object.values(value).map(decoded).join("\n") : "";
 }
 function text(value) {
   return typeof value === "string" ? value : void 0;
@@ -279,5 +370,8 @@ function text(value) {
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
   MemoryStore,
-  fold
+  clauses,
+  decoded,
+  fold,
+  terms
 });
