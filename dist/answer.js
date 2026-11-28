@@ -103,6 +103,7 @@ function fold(record, at) {
 // src/privacy.ts
 var singular = (word) => new RegExp("^\\p{L}{3,}[^s\\P{L}]s$", "u").test(word) ? word.slice(0, -1) : word;
 var filler = new Set("forget forgot erase delete remove scrub wipe drop don dont do not keep store save remember pretend never ever you me we us our he she his her their its it that this these those them what told say said tell mentioned shared about everything anything all any anywhere can could would will won want need to for in on at please actually hey ok okay also so and or an the my your of from with thank thanks anymore now again record memory related earlier before just".split(" ").map(singular));
+var calendar = new Set("monday tuesday wednesday thursday friday saturday sunday january february march april may june july august september october november december today tomorrow tonight yesterday".split(" ").map(singular));
 
 // src/ingest.ts
 function clip(text, tokens) {

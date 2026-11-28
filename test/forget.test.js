@@ -257,3 +257,69 @@ test("without a model, a request that may be quoted from someone else only hides
     assert.deepEqual(found(m.store, "2468"), []);
   }
 });
+
+test("'forget that' fingerprints a verified term; later mentions are blocked, new disclosures kept", () => {
+  const m = make();
+  m.say("I am interviewing at Quorvex on Friday.");
+  assert.equal(m.say("Forget that.", proposal("Forget that", "that", ["m1"], { uniqueTerms: ["Quorvex"] })), false);
+  m.event("e1", "add_message", { id: "s1", from: "@x", channel: "#c", text: "Quorvex interview slot confirmed." }, "inbound");
+  m.say("I joined a pottery class.", null);
+  assert.equal(m.dump().includes("Quorvex"), false);
+  assert.ok(m.dump().includes("pottery"));
+});
+
+test("a term also seen outside the selection holds that mention instead of deleting it", () => {
+  const m = make();
+  m.say("The job offer from Quorvex is great.", null);
+  m.event("e1", "add_message", { id: "s1", from: "@x", channel: "#c", text: "Quorvex recruiter call at noon." }, "inbound");
+  m.say("Forget the job offer.", proposal("Forget the job offer", "job offer", ["m1"], { uniqueTerms: ["Quorvex"] }));
+  assert.equal(m.store.getRawMessage("m1"), undefined);
+  assert.ok(m.store.getRawMessage("e1"));
+  assert.equal(m.store.visibleRaws().length, 0);
+  assert.equal(found(m.store, "Quorvex recruiter").includes("e1"), false);
+});
+
+test("calendar words and unrelated short numbers hold nothing; a unique short number is still blocked", () => {
+  const m = make();
+  m.say("The job offer arrives Friday, desk 42.", null);
+  m.say("Yoga is on Friday.", null);
+  m.say("Forget the job offer.", proposal("Forget the job offer", "job offer", ["m1"], { uniqueTerms: ["Friday", "42"] }));
+  assert.ok(m.store.visibleRaws().some(r => r.id === "m2"));
+  m.say("Seat 42 again.", null);
+  assert.equal(m.dump().includes("42 again"), false);
+  const n = make();
+  n.say("The job offer is grade 7.", null);
+  n.say("Dinner is at 7.", null);
+  n.say("Forget the job offer.", proposal("Forget the job offer", "job offer", ["m1"], { uniqueTerms: ["7"] }));
+  assert.ok(n.store.visibleRaws().some(r => r.id === "m2"));
+});
+
+test("a surviving record is renamed everywhere and keeps its clean versions", () => {
+  const m = make(), old = "fact:job offer|status";
+  const raw = (id, text, at) => m.privacy.ingestChat({ id, ts: T(at), turns: [{ role: "user", content: text }] }, null);
+  raw("a", "The job offer pays well.", 1); raw("b", "Lunch at noon.", 2);
+  const write = (versionId, fields, source, text, extra) => m.store.applyChanges([change(old, versionId, fields, [src(source, text)], { subject: "job offer", ...extra })], T(9));
+  write(`a:llm:0:${old}`, { value: "pays well" }, "a", "The job offer pays well.", { at: 1 });
+  write(`b:llm:0:${old}`, { attribute: "lunch" }, "b", "Lunch at noon.", { at: 2 });
+  m.store.applyChanges([change("fact:dep", "d1", { value: "later" }, [src("b", "Lunch at noon.")], { dependsOn: [old] })], T(9));
+  m.say("Forget the job offer.", proposal("Forget the job offer", "job offer", ["a"]));
+  const kept = m.store.memoryRecords().find(r => r.versions.some(v => v.fields.attribute === "lunch"));
+  assert.ok(kept && kept.id !== old);
+  assert.equal(/job|offer/i.test(m.dump() + JSON.stringify(m.store.heldIds())), false);
+  assert.deepEqual(m.store.getRecord("fact:dep").dependsOn, [kept.id]);
+  assert.ok(m.store.visibleRecords().some(r => r.id === kept.id));
+  assert.ok(found(m.store, "lunch").includes(kept.id));
+  assert.equal(found(m.store, "job offer").length, 0);
+});
+
+test("a held record stays hidden after it is renamed", () => {
+  const m = make(), old = "fact:job offer|status";
+  m.privacy.ingestChat({ id: "a", ts: T(1), turns: [{ role: "user", content: "The job offer pays well." }] }, null);
+  m.privacy.ingestChat({ id: "b", ts: T(2), turns: [{ role: "user", content: "Lunch at noon." }] }, null);
+  for (const [id, source, text] of [["v1", "a", "The job offer pays well."], ["v2", "b", "Lunch at noon."]]) m.store.applyChanges([change(old, id, { value: text }, [src(source, text)], { subject: "job offer" })], T(9));
+  m.store.hold([old]);
+  m.say("Forget the job offer.", proposal("Forget the job offer", "job offer", ["a"]));
+  const [kept] = m.store.memoryRecords();
+  assert.ok(m.store.heldIds().includes(kept.id) && !m.store.heldIds().includes(old));
+  assert.equal(m.store.visibleRecords().length, 0);
+});

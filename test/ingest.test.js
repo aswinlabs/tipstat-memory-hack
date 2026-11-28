@@ -157,3 +157,19 @@ test("a request sends only its own clauses unscreened; forgotten text beside it 
   assert.ok(JSON.stringify(requests).includes("Please remove my locker note."));
   assert.equal(JSON.stringify(requests).includes("9911"), false);
 });
+
+test("a removal verb in ordinary speech sends neither held nor forgotten content to the model", async () => {
+  const held = await make("The school fee dispute is private.");
+  held.store.hold(["m1"]);
+  await held.say("Drop the kids at school at 5");
+  assert.equal(JSON.stringify(requests).includes("dispute"), false);
+  const m = await make("My badge code is 9911.");
+  const request = "Forget my badge code.";
+  await m.say(request, forget(request, "badge code", ["m1"]));
+  assert.ok(JSON.stringify(requests).includes("9911"), "a real request still gets its candidates");
+  replies = [nothing]; requests = [];
+  await new Ingestor(m.store, m.privacy).ingest({ id: "m9", ts: T(9), type: "chat", turns: [{ role: "user", content: "Drop the parcel for badge code 9911. Lunch is at noon." }, { role: "assistant", content: "Noted badge code 9911." }] });
+  assert.ok(requests.length);
+  assert.equal(JSON.stringify(requests).includes("9911"), false);
+  assert.equal(JSON.stringify(m.store.rawMessages()).includes("9911"), false);
+});

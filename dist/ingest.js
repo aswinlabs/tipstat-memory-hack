@@ -89,6 +89,7 @@ function classify(clause) {
   return { cue: strict ? "strict" : "removal", text: clause, target, weak: !remembers && !/\bforget\b/u.test(value) };
 }
 var cueClauses = (segments) => segments.flatMap((s) => s.origin === "user_direct" ? clauses(s.text).flatMap((c) => classify(c) ?? []) : []);
+var calendar = new Set("monday tuesday wednesday thursday friday saturday sunday january february march april may june july august september october november december today tomorrow tonight yesterday".split(" ").map(singular));
 function cueOf(segments) {
   const found = cueClauses(segments);
   return found.some((c) => c.cue === "strict") ? "strict" : found.length ? "removal" : "none";
@@ -175,13 +176,19 @@ var Ingestor = class {
     });
   }
   candidates(segments) {
+    const requested = this.privacy.forgetCandidates(segments), exempt = new Set(requested);
     const describe = (id) => {
       const raw = this.store.getRawMessage(id), record = this.store.getRecord(id);
-      if (raw) return { id, type: raw.kind, text: clip(raw.segments.map((s) => s.text).join(" "), 150) };
-      return record && { id, type: record.type, text: clip(`${record.subject} ${record.versions.map((v) => decoded(v.fields)).join(" ")}`, 150) };
+      if (raw) {
+        const safe = exempt.has(id) ? raw : this.privacy.screenRaw(raw);
+        return safe && { id, type: raw.kind, text: clip(safe.segments.map((s) => s.text).join(" "), 150) };
+      }
+      if (!record) return void 0;
+      const text = `${record.subject} ${record.versions.map((v) => decoded(v.fields)).join(" ")}`;
+      return exempt.has(id) || !this.privacy.scanOutput(text) ? { id, type: record.type, text: clip(text, 150) } : void 0;
     };
     const query = this.privacy.screen(segments.filter((s) => s.origin !== "assistant")).map((s) => s.text).join(" ");
-    const ids = [...this.privacy.forgetCandidates(segments), ...this.store.search(query, { limit: 8 }).map((hit) => hit.id)];
+    const ids = [...requested, ...this.store.search(query, { limit: 8 }).map((hit) => hit.id)];
     return [...new Set(ids)].slice(0, 8).flatMap((id) => describe(id) ?? []);
   }
   change(value, segments, messageId, observedAt, order, offered, forgot) {

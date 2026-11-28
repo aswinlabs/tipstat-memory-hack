@@ -85,12 +85,15 @@ export class MemoryStore {
   setContentGuard(guard: (text: string) => boolean): void { this.contentGuard = guard; }
   hold(ids: string[]): void { for (const id of ids) this.held.add(id); this.indexedAt = undefined; }
   heldIds(): string[] { return [...this.held]; }
-  replacePrivacyState(raws: RawMessage[], records: MemoryRecord[], at?: string): void {
+  replacePrivacyState(raws: RawMessage[], records: MemoryRecord[], at?: string, renamed = new Map<string, string>()): void {
     const nextRaws = new Map(raws.map(raw => [raw.id, clone(raw)])), nextRecords = new Map(records.map(record => [record.id, clone(record)]));
     for (const raw of nextRaws.values()) validateRaw(raw);
     for (const record of nextRecords.values()) for (const version of record.versions) validateVersion(record.type, version);
     const latest = maxTime(this.latest, at);
     const indexTime = latest === undefined ? undefined : ms(latest);
+    // Holds follow a renamed record, and no old record id lingers in the hold list.
+    for (const [old, next] of renamed) if (this.held.delete(old) && nextRecords.has(next)) this.held.add(next);
+    for (const id of this.records.keys()) if (!nextRecords.has(id)) this.held.delete(id);
     this.raws = nextRaws; this.records = nextRecords; this.latest = latest; this.index = this.buildIndex(nextRecords, nextRaws, indexTime); this.indexedAt = indexTime;
   }
 

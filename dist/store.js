@@ -156,12 +156,14 @@ var MemoryStore = class {
   heldIds() {
     return [...this.held];
   }
-  replacePrivacyState(raws, records, at) {
+  replacePrivacyState(raws, records, at, renamed = /* @__PURE__ */ new Map()) {
     const nextRaws = new Map(raws.map((raw) => [raw.id, clone(raw)])), nextRecords = new Map(records.map((record) => [record.id, clone(record)]));
     for (const raw of nextRaws.values()) validateRaw(raw);
     for (const record of nextRecords.values()) for (const version of record.versions) validateVersion(record.type, version);
     const latest = maxTime(this.latest, at);
     const indexTime = latest === void 0 ? void 0 : ms(latest);
+    for (const [old, next] of renamed) if (this.held.delete(old) && nextRecords.has(next)) this.held.add(next);
+    for (const id of this.records.keys()) if (!nextRecords.has(id)) this.held.delete(id);
     this.raws = nextRaws;
     this.records = nextRecords;
     this.latest = latest;

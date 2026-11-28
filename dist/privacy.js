@@ -70,6 +70,9 @@ function classify(clause) {
   return { cue: strict ? "strict" : "removal", text: clause, target, weak: !remembers && !/\bforget\b/u.test(value) };
 }
 var cueClauses = (segments) => segments.flatMap((s) => s.origin === "user_direct" ? clauses(s.text).flatMap((c) => classify(c) ?? []) : []);
+var memoryRequest = (c) => c.cue === "strict" || !c.weak;
+var calendar = new Set("monday tuesday wednesday thursday friday saturday sunday january february march april may june july august september october november december today tomorrow tonight yesterday".split(" ").map(singular));
+var isForgetRequest = (segments) => cueClauses(segments).some(memoryRequest);
 function cueOf(segments) {
   const found = cueClauses(segments);
   return found.some((c) => c.cue === "strict") ? "strict" : found.length ? "removal" : "none";
@@ -149,7 +152,8 @@ var PrivacyService = class {
       const m = this.find([c.target]);
       return [...m.rawIds, ...m.recordIds];
     });
-    return [.../* @__PURE__ */ new Set([...ids, ...this.previousChat ? [this.previousChat] : []])];
+    const previous = this.previousChat && (cues.some(memoryRequest) || this.store.visibleRaws().some((r) => r.id === this.previousChat)) ? [this.previousChat] : [];
+    return [.../* @__PURE__ */ new Set([...ids, ...previous])];
   }
   ingestAppEvent(message) {
     const id = asString(message.id), ts = asString(message.ts), op = asString(message.op), data = message.data, source = message.source;
@@ -161,9 +165,9 @@ var PrivacyService = class {
     }
     this.store.ingestAppEvent(id, ts, op, clean, source, (raw) => this.screenRaw(raw));
   }
-  /** What extraction may see of a segment: clauses carrying a removal cue verbatim, everything else screened. */
+  /** What extraction may see of a segment: clauses of a memory request verbatim, everything else screened. */
   forModel(segment, messageId) {
-    const cued = (text) => cueOf([{ ...segment, text }]) !== "none", ids = { messageIds: [messageId] };
+    const cued = (text) => isForgetRequest([{ ...segment, text }]), ids = { messageIds: [messageId] };
     if (!cued(segment.text)) return this.screen([segment], ids)[0];
     if (!this.matches(segment.text, {})) return segment;
     const parts = clauses(segment.text), rest = parts.filter((part) => !cued(part)).join("\n");
@@ -242,27 +246,53 @@ var PrivacyService = class {
     const wanted = content(p.targetPhrase);
     if (!wanted.length) {
       if (p.candidateIds.length !== 1 || p.candidateIds[0] !== this.previousChat) return false;
-      return this.remove({ targets: [], rawIds: new Set(p.candidateIds), recordIds: /* @__PURE__ */ new Set(), wholeIds: new Set(p.candidateIds) }, at);
+      const said = this.store.getRawMessage(p.candidateIds[0])?.segments.map((s) => s.text).join(" ") ?? "";
+      const chat = new Set(p.candidateIds), named2 = this.verifyTerms(p.uniqueTerms, chat, chat);
+      if (!this.remove({ targets: [], rawIds: chat, recordIds: /* @__PURE__ */ new Set(), wholeIds: chat }, at, named2.terms)) return false;
+      this.holdOutside(named2.shared, chat, content(said));
+      return true;
     }
     if (this.needsEverything(p.evidence, wanted, p.targetPhrase)) return false;
     const found = this.find([wanted]), selected = new Set(p.candidateIds);
     const grounded = new Set([...found.rawIds, ...found.recordIds].filter((id) => selected.has(id)));
-    const targets = [wanted], terms = [], accepted = new Set(grounded);
-    const people = new Set(this.store.memoryRecords().filter((r) => r.type === "person").flatMap((r) => anchors([r.subject, ...r.aliases].join(" "))));
-    for (const term of p.uniqueTerms) {
-      const words = content(term);
-      if (!words.length || !/[\p{Lu}\p{N}]/u.test(term) || words.every((w) => people.has(w))) continue;
-      const holders = this.find([words]), all = [...holders.rawIds, ...holders.recordIds];
-      const inside = (id) => selected.has(id) || (this.store.getRecord(id)?.versions.every((v) => v.sources.every((s) => selected.has(s.messageId))) ?? false);
-      if (!all.some((id) => grounded.has(id)) || !all.every(inside)) continue;
-      terms.push(words);
-      targets.push(words);
-      for (const id of all) accepted.add(id);
-    }
+    const named = this.verifyTerms(p.uniqueTerms, grounded, selected), terms = named.terms;
+    const targets = [wanted, ...terms], accepted = /* @__PURE__ */ new Set([...grounded, ...named.ids]);
     if (![...selected].every((id) => accepted.has(id))) return false;
     const rawIds = new Set([...accepted].filter((id) => raws.has(id))), recordIds = new Set([...accepted].filter((id) => records.has(id)));
     for (const id of recordIds) for (const v of this.store.getRecord(id).versions) for (const s of v.sources) if (found.rawIds.includes(s.messageId)) rawIds.add(s.messageId);
-    return this.remove({ targets, rawIds, recordIds }, at, terms);
+    if (!this.remove({ targets, rawIds, recordIds }, at, terms)) return false;
+    this.holdOutside(named.shared, selected, wanted);
+    return true;
+  }
+  /** Indirect mentions. A term seen only inside the selection is deleted with it; one also seen outside is `shared`. */
+  verifyTerms(proposed, grounded, selected) {
+    const people = new Set(this.store.memoryRecords().filter((r) => r.type === "person").flatMap((r) => anchors([r.subject, ...r.aliases].join(" "))));
+    const terms = [], ids = [], shared = [];
+    const inside = (id) => selected.has(id) || (this.store.getRecord(id)?.versions.every((v) => v.sources.every((s) => selected.has(s.messageId))) ?? false);
+    for (const term of proposed) {
+      const words = content(term);
+      if (!words.length || !/[\p{Lu}\p{N}]/u.test(term) || words.every((w) => people.has(w)) || words.every((w) => calendar.has(w))) continue;
+      const holders = this.find([words]), all = [...holders.rawIds, ...holders.recordIds];
+      if (!all.some((id) => grounded.has(id))) continue;
+      if (all.every(inside)) {
+        terms.push(words);
+        ids.push(...all);
+      } else shared.push(words);
+    }
+    return { terms, ids, shared };
+  }
+  /** Plausible but unselected mentions are hidden, never deleted. A short number also needs a shared target word. */
+  holdOutside(shared, selected, related) {
+    for (const words of shared) {
+      const short = words.every((w) => /^\d{1,2}$/u.test(w)), match = this.find([words]);
+      const outside = (id) => {
+        if (selected.has(id)) return false;
+        if (!short) return true;
+        const record = this.store.getRecord(id), text = record ? [identity(record), ...record.versions.map(versionText)].join(" ") : this.store.getRawMessage(id).segments.map((s) => s.text).join(" ");
+        return anchors(text).some((w) => w !== words[0] && related.includes(w));
+      };
+      this.hold({ rawIds: match.rawIds.filter(outside), recordIds: match.recordIds.filter(outside) }, [words]);
+    }
   }
   unresolved(targets, selected, offered, at) {
     const match = this.find(targets.filter((t) => t.length));
@@ -325,7 +355,7 @@ var PrivacyService = class {
       if (segments.length) kept.push({ ...raw, segments });
       else gone.add(raw.id);
     }
-    const removed = /* @__PURE__ */ new Set(), retained = [];
+    const removed = /* @__PURE__ */ new Set(), affected = /* @__PURE__ */ new Set(), retained = [];
     for (const record of records) {
       const selected = plan.recordIds.has(record.id);
       const scoped = (v) => selected || v.sources.some((s) => plan.rawIds.has(s.messageId));
@@ -358,6 +388,7 @@ var PrivacyService = class {
         else changed = true;
       }
       if (dropped.length) changed = true;
+      if (selected || dropped.length) affected.add(record.id);
       if (!versions.length) {
         removed.add(record.id);
         continue;
@@ -378,7 +409,8 @@ var PrivacyService = class {
         dirty = true;
       }
     }
-    this.store.replacePrivacyState(kept, retained, at);
+    const renamed = scrubIdentities(retained, affected, removed, [...targets, ...terms]);
+    this.store.replacePrivacyState(kept, retained, at, renamed);
     const surviving = new Set(anchors([...kept.flatMap((r) => r.segments.map((s) => s.text)), ...retained.map((r) => [identity(r), ...r.aliases, ...r.versions.map(versionText)].join(" "))].join(" ")));
     const own = records.filter((r) => removed.has(r.id) && r.type !== "person").flatMap((r) => [r.subject, ...r.aliases].map(anchors).filter((g) => g.length > 1 && g.every((w) => !surviving.has(w))));
     const groups = [...targets.slice(0, 1), ...terms, ...own].filter((g) => g.length).map((g) => g.map((x) => this.fp(x)));
@@ -429,6 +461,26 @@ function redact(text, targets) {
   let parts = clauses(text).filter((c) => !hasAny(c, targets));
   for (const wanted of targets) if (hasAnchors(parts.join(" "), wanted)) parts = parts.filter((c) => !anchors(c).some((w) => wanted.includes(w)));
   return parts.length === clauses(text).length ? text : parts.join("\n");
+}
+function scrubIdentities(retained, affected, removed, targets) {
+  const words = new Set(targets.flat()), spaced = (s) => s.replace(/_/gu, " ");
+  const tainted = (s) => anchors(spaced(s)).some((w) => words.has(w));
+  const carries = (parts) => hasAny(spaced(parts.join(" ")), targets);
+  const renamed = /* @__PURE__ */ new Map(), opaque = (type) => `${type}:redacted:${(0, import_node_crypto.randomBytes)(6).toString("hex")}`;
+  for (const id of removed) if (carries([id])) renamed.set(id, opaque(id.split(":")[0]));
+  for (const record of retained) {
+    if (!affected.has(record.id) || !carries([record.id, record.key, record.subject, ...record.aliases])) continue;
+    record.aliases = record.aliases.filter((a) => !tainted(a));
+    if (tainted(record.subject)) record.subject = "[redacted]";
+    if (record.appIds.includes(record.id) || !(tainted(record.id) || tainted(record.key))) continue;
+    const old = record.id, next = opaque(record.type), move = (s) => s.split(old).join(next);
+    renamed.set(old, next);
+    record.id = next;
+    record.key = next;
+    record.versions = record.versions.map((v) => ({ ...v, id: move(v.id), ...v.supersedes ? { supersedes: v.supersedes.map(move) } : {} }));
+  }
+  for (const record of retained) record.dependsOn = record.dependsOn.map((id) => renamed.get(id) ?? id);
+  return renamed;
 }
 var identity = (r) => `${r.key} ${r.subject}`;
 var versionText = (v) => `${decoded(v.fields)} ${v.sources.map((s) => s.excerpt).join(" ")}`;
