@@ -1,11 +1,11 @@
 export type BudgetKind = "message" | "answer" | "act";
 export interface Budget { limit: number; calls: number; used: number; deadline: number; }
-export interface ChatRequest { messages: { role: "system" | "user"; content: string }[]; tools?: unknown[]; maxTokens?: number; }
+export interface ChatRequest { messages: { role: "system" | "user" | "assistant" | "tool"; content: string; tool_calls?: unknown[]; tool_call_id?: string }[]; tools?: unknown[]; maxTokens?: number; }
 export interface ToolCall { id?: string; name: string; arguments: string; }
 export interface ChatResult { ok: boolean; text?: string; toolCalls?: ToolCall[]; error?: "budget" | "timeout" | "network" | "invalid"; used: number; }
 
 export function estimateTokens(request: ChatRequest): number {
-  const text = [...request.messages.map(message => message.content), request.tools ? JSON.stringify(request.tools) : ""].join("");
+  const text = [...request.messages.map(message => message.content + (message.tool_calls ? JSON.stringify(message.tool_calls) : "")), request.tools ? JSON.stringify(request.tools) : ""].join("");
   return [...text].reduce((n, char) => n + (char.charCodeAt(0) > 127 ? 1 : .25), 0) + 32;
 }
 export function newBudget(kind: BudgetKind): Budget {

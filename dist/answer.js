@@ -28,7 +28,7 @@ module.exports = __toCommonJS(answer_exports);
 
 // src/llm.ts
 function estimateTokens(request) {
-  const text = [...request.messages.map((message) => message.content), request.tools ? JSON.stringify(request.tools) : ""].join("");
+  const text = [...request.messages.map((message) => message.content + (message.tool_calls ? JSON.stringify(message.tool_calls) : "")), request.tools ? JSON.stringify(request.tools) : ""].join("");
   return [...text].reduce((n, char) => n + (char.charCodeAt(0) > 127 ? 1 : 0.25), 0) + 32;
 }
 function newBudget(kind) {

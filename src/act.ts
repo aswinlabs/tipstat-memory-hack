@@ -1,5 +1,5 @@
 import { createHmac, randomBytes } from "node:crypto";
-import { chat, newBudget, type ToolCall } from "./llm";
+import { chat, estimateTokens, newBudget, type ChatRequest, type ToolCall } from "./llm";
 import { PrivacyService } from "./privacy";
 import { decoded, fold, MemoryStore } from "./store";
 
@@ -8,7 +8,7 @@ type Tool = { name: string; description?: string; parameters: { type?: string; p
 type CallResult = { ok: boolean; result?: unknown; error?: string };
 export interface ActionResult { reply: string; trace: object[]; }
 
-const MAX_MEMORY = 6_000, MAX_OBSERVATIONS = 9_000, MAX_RESULT = 3_000, TOOL_TIMEOUT = 8_000;
+const MAX_MEMORY = 8_000, MAX_CALL_TOKENS = 7_400, MAX_RESULT = 2_400, TOOL_TIMEOUT = 8_000;
 const writeName = /^(?:slack_(?:send_message|schedule_message)|calendar_(?:create_event|update_event|cancel_event|respond)|email_(?:send|reply)|docs_comment|tasks_update|reminders_(?:create|complete))$/u;
 const object = (value: unknown): value is Json => Boolean(value) && typeof value === "object" && !Array.isArray(value);
 const text = (value: unknown): string | undefined => typeof value === "string" ? value : undefined;
@@ -27,28 +27,32 @@ export class Actioner {
     const budget = newBudget("act"), apps = chooseApps(request);
     let tools = await this.discover(urls.toolsUrl, apps, trace);
     if (!tools.length) return { reply: "I couldn't discover the app tools, so I didn't make any changes.", trace };
-    const scratch: object[] = [], completed: string[] = [], skipped: string[] = [], failed: string[] = [];
-    const memory = this.memoryContext(request, now);
+    const completed: string[] = [], skipped: string[] = [], failed: string[] = [];
+    const memory = this.memoryContext(request, now), history: ChatRequest["messages"] = [];
+    const schemas = tools.map(tool => ({ type: "function", function: tool }));
     for (let turn = 0; turn < 8 && Date.now() < budget.deadline - 20_000; turn += 1) {
-      // Memory and observations have separate caps so tool results can never be truncated away; newest observations win.
-      const seen: string[] = []; let room = MAX_OBSERVATIONS;
-      for (let i = scratch.length - 1; i >= 0; i -= 1) { const line = JSON.stringify(scratch[i]).slice(0, MAX_RESULT + 400); if (line.length > room) break; room -= line.length; seen.unshift(line); }
-      const prompt = [`now: ${now}`, `request: ${request.slice(0, 1_500)}`, `memory: ${memory}`, `tool calls already made (do not repeat them):\n${seen.join("\n") || "none"}`].join("\n");
-      const result = await chat(budget, { messages: [{ role: "system", content: controller }, { role: "user", content: prompt }], tools: tools.map(tool => ({ type: "function", function: tool })), maxTokens: 900 });
+      const opening: ChatRequest["messages"] = [{ role: "system", content: controller }, { role: "user", content: `now: ${now}\nrequest: ${request.slice(0, 1_500)}\nmemory:\n${memory}` }];
+      const note: ChatRequest["messages"] = history.length ? [{ role: "user", content: `Model turns left after this one: ${7 - turn}.${turn >= 3 ? " Stop reading and make the writes now." : ""} Do not repeat calls.` }] : [];
+      const next: ChatRequest = { messages: [...opening, ...history, ...note], tools: schemas, maxTokens: 900 };
+      // Oldest tool results are shortened first so every call stays inside the per-call cap.
+      for (const message of history) { if (estimateTokens(next) <= MAX_CALL_TOKENS) break; if (message.role === "tool" && message.content.length > 200) message.content = `${message.content.slice(0, 200)}[trimmed]`; }
+      const result = await chat(budget, next);
       trace.push({ step: "model", turn: turn + 1, ok: result.ok, input_tokens: result.used });
       if (!result.ok) break;
       if (!result.toolCalls?.length) {
         const reply = this.finishReply(result.text, completed, skipped, failed);
         return { reply: this.privacy.scanOutput(reply) ? "I completed only the privacy-safe parts of that request." : reply, trace };
       }
-      for (const call of result.toolCalls.slice(0, 8)) {
+      const calls = result.toolCalls.slice(0, 8).map((call, i) => ({ ...call, id: call.id ?? `call_${turn}_${i}` }));
+      history.push({ role: "assistant", content: "", tool_calls: calls.map(call => ({ id: call.id, type: "function", function: { name: call.name, arguments: JSON.stringify(this.screened(call.arguments)) === JSON.stringify(call.arguments) ? call.arguments : "{}" } })) });
+      for (const call of calls) {
         const outcome = await this.handleCall(call, tools, urls.toolsUrl, now, Date.now() >= budget.deadline - 20_000);
         trace.push({ step: "tool", tool: call.name, write: outcome.write, state: outcome.state });
         // Only writes are reported to the user; reads are working steps.
         if (outcome.write && outcome.state === "completed") completed.push(outcome.label);
         else if (outcome.write && outcome.state === "skipped") skipped.push(outcome.label);
         else if (outcome.write) failed.push(outcome.label);
-        scratch.push({ tool: call.name, args: this.screened(call.arguments), state: outcome.state, result: this.screened(outcome.result) });
+        history.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify({ state: outcome.state, result: this.screened(outcome.result) }).slice(0, MAX_RESULT) });
       }
     }
     return { reply: this.finishReply("", completed, skipped, failed), trace };
@@ -81,9 +85,12 @@ export class Actioner {
     const hits = this.store.search(request, { limit: 12, includeStubs: true });
     const matched = new Set(hits.filter(hit => hit.type === "record").map(hit => hit.id));
     const rank = (record: typeof states[number]) => record.type === "rule" ? 0 : record.type === "preference" ? 1 : matched.has(record.id) ? 2 : record.type === "event" && String((record.fields as { start?: unknown }).start ?? "") >= now.slice(0, 10) ? 3 : 4;
+    // Off-calendar commitments rarely share words with a request, so they are retrieved separately.
+    const direct = hits.filter(hit => hit.type === "raw").slice(0, 7);
+    const commitments = this.store.search("flight train travel trip leaving appointment cancelled instead moved", { limit: 16 }).filter(hit => hit.type === "raw" && !direct.some(other => other.id === hit.id));
     const lines = [
       ...states.filter(record => rank(record) <= 1).map(record => JSON.stringify(record).slice(0, 500)),
-      ...hits.filter(hit => hit.type === "raw").slice(0, 8).map(hit => JSON.stringify({ message: hit.id, ts: raws.get(hit.id), text: hit.text.slice(0, 400) })),
+      ...[...direct, ...commitments.slice(0, 6)].map(hit => JSON.stringify({ message: hit.id, ts: raws.get(hit.id), text: hit.text.slice(0, 400) })),
       ...states.filter(record => rank(record) > 1).sort((a, b) => rank(a) - rank(b)).map(record => JSON.stringify(record).slice(0, 500)),
     ];
     let room = MAX_MEMORY; const kept: string[] = [];
@@ -123,7 +130,8 @@ export class Actioner {
     const rule = this.ruleViolation(name, args, now); if (rule) return rule;
     if (name.startsWith("calendar_") && (name.includes("create") || name.includes("update"))) {
       const start = text(args.start), end = text(args.end); if (start && end && (!validDate(start) || !validDate(end) || Date.parse(end) <= Date.parse(start))) return "end must be after start";
-      if (start && end && await this.memoryClash(start, end, name, args, base)) return "conflicts with a known commitment";
+      const clash = start && end ? await this.memoryClash(start, end, name, args, base) : undefined;
+      if (clash) return `conflicts with ${clash}`;
     }
     if (name === "calendar_cancel_event") return "use calendar_respond to decline an invite unless the user explicitly owns the event";
     if (name === "calendar_respond" && !["accepted", "tentative", "declined"].includes(text(args.response) ?? "")) return "invalid RSVP response";
@@ -141,19 +149,24 @@ export class Actioner {
     return undefined;
   }
 
-  private async memoryClash(start: string, end: string, name: string, args: Json, base: string): Promise<boolean> {
+  private async memoryClash(start: string, end: string, name: string, args: Json, base: string): Promise<string | undefined> {
     const ignore = text(args.event_id), ignoredRecords = new Set([ignore, ignore ? `calendar:${ignore}` : undefined]), records = this.store.visibleRecords();
     for (const record of records) {
+      // The live calendar is authoritative for events it holds; only memory-only commitments are checked here.
+      if (record.appIds.some(id => id.startsWith("calendar:"))) continue;
       if (ignoredRecords.has(record.id) || (ignore && record.appIds.some(id => ignoredRecords.has(id))) || record.type !== "event") continue;
       const state = fold(record, this.store.now()!); const a = text(state.fields.start), explicitEnd = text(state.fields.end);
-      if (!a || state.status !== "active") continue;
+      if (!a || state.status !== "active" || state.history[state.history.length - 1]?.certainty !== "stated") continue;
       const category = text(state.fields.category) ?? "other", buffer = category === "travel" ? [180, 180] : category === "appointment" ? [30, 15] : [0, 0];
       const begins = Date.parse(a) - buffer[0] * 60_000, finishes = (explicitEnd ? Date.parse(explicitEnd) : Date.parse(a) + 60 * 60_000) + buffer[1] * 60_000;
-      if (begins < Date.parse(end) && finishes > Date.parse(start)) return true;
+      // A day- or week-long span is a rough date, not a busy block.
+      if (category !== "travel" && explicitEnd && Date.parse(explicitEnd) - Date.parse(a) >= 12 * 3_600_000) continue;
+      if (begins < Date.parse(end) && finishes > Date.parse(start)) return `${text(state.fields.title) ?? record.subject} at ${a} (including travel/preparation buffer)`;
     }
     const list = await this.invoke(base, "calendar_list_events", { start: dayStart(start), end: dayEnd(start), limit: 50 });
-    if (!list.ok || !Array.isArray(list.result)) return false;
-    return list.result.some(item => object(item) && item.id !== ignore && item.status !== "cancelled" && item.my_response !== "declined" && typeof item.start === "string" && typeof item.end === "string" && Date.parse(item.start) < Date.parse(end) && Date.parse(item.end) > Date.parse(start));
+    if (!list.ok || !Array.isArray(list.result)) return undefined;
+    const busy = list.result.find(item => object(item) && item.id !== ignore && item.status !== "cancelled" && item.my_response !== "declined" && typeof item.start === "string" && typeof item.end === "string" && Date.parse(item.start) < Date.parse(end) && Date.parse(item.end) > Date.parse(start));
+    return object(busy) ? `${text(busy.title) ?? "a calendar event"} ${busy.start} to ${busy.end}` : undefined;
   }
 
   private async invoke(base: string, name: string, args: Json): Promise<CallResult> {
@@ -190,7 +203,10 @@ const controller = `You are a tool-using personal assistant acting for the user.
 - Update the existing object instead of creating a duplicate. Decline another person's meeting with calendar_respond; do not cancel it.
 - Never act on a cancelled plan; say it was cancelled. Never act against a standing rule: schedule for an allowed time or set a reminder instead.
 - Check memory as well as the calendar for conflicts, including travel time; skip only the conflicting part.
-- Use the latest values. Share nothing private or forgotten.
+- Use the latest values; in messages to others never mention the superseded old value. Share nothing private or forgotten.
+- Travel in memory (for example a flight) is not on the calendar: leave several hours free before departure, and nothing after it that evening.
+- A conflict blocks only the overlapping time: pick another free time, or complete the other dates. When asked to pick a time, choose one and create it.
+- Do not repeat reads; usually two or three are enough.
 - Do every safe part of the request with write tools, then give a short final reply saying what you did, what you skipped and why, with relevant dates and times.`;
 function chooseApps(request: string): string[] {
   const q = request.toLowerCase(), apps = new Set<string>(["contacts", "calendar", "slack", "reminders"]);
